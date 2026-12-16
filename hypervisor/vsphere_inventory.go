@@ -8,7 +8,7 @@ import (
 
 	"github.com/vmware/govmomi/vim25/types"
 
-	hostmonitor "github.com/ceburu/ceburu-host-monitor"
+	hostmonitor "github.com/Ceburu-Systems-Inc/ceburu-host-monitor"
 )
 
 // Host properties beyond "summary" that only feed derived inventory records. A host that

@@ -10,8 +10,8 @@ import (
 	"sync"
 	"time"
 
-	hostmonitor "github.com/ceburu/ceburu-host-monitor"
-	"github.com/ceburu/ceburu-host-monitor/sweep"
+	hostmonitor "github.com/Ceburu-Systems-Inc/ceburu-host-monitor"
+	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/sweep"
 )
 
 // Service runs one config at a time. Reload swaps it for another.

@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"time"
 
-	hostmonitor "github.com/ceburu/ceburu-host-monitor"
+	hostmonitor "github.com/Ceburu-Systems-Inc/ceburu-host-monitor"
 	metricscollector "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	common "go.opentelemetry.io/proto/otlp/common/v1"
 	metrics "go.opentelemetry.io/proto/otlp/metrics/v1"

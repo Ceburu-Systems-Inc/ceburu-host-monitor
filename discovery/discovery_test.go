@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	hostmonitor "github.com/ceburu/ceburu-host-monitor"
-	"github.com/ceburu/ceburu-host-monitor/transport"
+	hostmonitor "github.com/Ceburu-Systems-Inc/ceburu-host-monitor"
+	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/transport"
 )
 
 type fixtureExecutor struct {

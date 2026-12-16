@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	hostmonitor "github.com/ceburu/ceburu-host-monitor"
+	hostmonitor "github.com/Ceburu-Systems-Inc/ceburu-host-monitor"
 )
 
 type names map[string]string // credential name -> username; missing = no secret on this machine

@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	hm "github.com/ceburu/ceburu-host-monitor"
-	"github.com/ceburu/ceburu-host-monitor/asset"
+	hm "github.com/Ceburu-Systems-Inc/ceburu-host-monitor"
+	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/asset"
 )
 
 func esxiBatch(id string, at time.Time, records ...hm.Record) hm.Batch {

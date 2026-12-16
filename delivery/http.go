@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	hostmonitor "github.com/ceburu/ceburu-host-monitor"
+	hostmonitor "github.com/Ceburu-Systems-Inc/ceburu-host-monitor"
 	logscollector "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	metricscollector "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	"google.golang.org/protobuf/encoding/protojson"

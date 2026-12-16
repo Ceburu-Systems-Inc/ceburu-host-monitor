@@ -186,7 +186,7 @@ go to the endpoint plus `/v1/metrics`, as the OTel Collector's `otlphttp` export
 every resource, as the OTel Collector did. While `config_id` is set, the agent also sends `agentless.probe.alive`
 every `heartbeat_interval` (default 15 s) with `agent.id` (the `collector_id`, which must be the config's
 `agent_id`), `service.version`, `agentless.signal=agent.heartbeat` and `agentless.health.status=okay`; that is what
-marks the agent alive. Set the version at build time with `-ldflags "-X github.com/ceburu/ceburu-host-monitor.Version=1.2.3"`.
+marks the agent alive. Set the version at build time with `-ldflags "-X github.com/Ceburu-Systems-Inc/ceburu-host-monitor.Version=1.2.3"`.
 
 Like the OTel Collector's file queue and Fluent Bit's filesystem buffer, delivery never stops on its own:
 

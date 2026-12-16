@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	hostmonitor "github.com/ceburu/ceburu-host-monitor"
+	hostmonitor "github.com/Ceburu-Systems-Inc/ceburu-host-monitor"
 	"golang.org/x/crypto/ssh"
 )
 

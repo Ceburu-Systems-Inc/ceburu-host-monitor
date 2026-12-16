@@ -24,12 +24,12 @@ import (
 	"strings"
 	"time"
 
-	hostmonitor "github.com/ceburu/ceburu-host-monitor"
-	"github.com/ceburu/ceburu-host-monitor/delivery"
-	"github.com/ceburu/ceburu-host-monitor/monitor"
-	"github.com/ceburu/ceburu-host-monitor/service"
-	"github.com/ceburu/ceburu-host-monitor/sweep"
-	"github.com/ceburu/ceburu-host-monitor/transport"
+	hostmonitor "github.com/Ceburu-Systems-Inc/ceburu-host-monitor"
+	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/delivery"
+	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/monitor"
+	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/service"
+	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/sweep"
+	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/transport"
 )
 
 func main() {

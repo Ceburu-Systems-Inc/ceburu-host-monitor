@@ -15,8 +15,8 @@ import (
 	"github.com/vmware/govmomi/simulator"
 	"github.com/vmware/govmomi/vim25/types"
 
-	hostmonitor "github.com/ceburu/ceburu-host-monitor"
-	"github.com/ceburu/ceburu-host-monitor/transport"
+	hostmonitor "github.com/Ceburu-Systems-Inc/ceburu-host-monitor"
+	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/transport"
 )
 
 func simulatedVSphere(t *testing.T) (*simulator.Server, hostmonitor.Request, credentialsFunc) {

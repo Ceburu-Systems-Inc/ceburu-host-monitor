@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ceburu/ceburu-host-monitor/asset"
-	"github.com/ceburu/ceburu-host-monitor/internal/configdoc"
+	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/asset"
+	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/internal/configdoc"
 )
 
 type Duration time.Duration

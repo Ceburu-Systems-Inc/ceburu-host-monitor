@@ -11,14 +11,14 @@ import (
 
 	"github.com/miekg/dns"
 
-	hm "github.com/ceburu/ceburu-host-monitor"
-	hostmonitor "github.com/ceburu/ceburu-host-monitor"
-	"github.com/ceburu/ceburu-host-monitor/collectors"
-	"github.com/ceburu/ceburu-host-monitor/credtest"
-	"github.com/ceburu/ceburu-host-monitor/hypervisor"
-	"github.com/ceburu/ceburu-host-monitor/ping"
-	"github.com/ceburu/ceburu-host-monitor/snmp"
-	"github.com/ceburu/ceburu-host-monitor/transport"
+	hm "github.com/Ceburu-Systems-Inc/ceburu-host-monitor"
+	hostmonitor "github.com/Ceburu-Systems-Inc/ceburu-host-monitor"
+	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/collectors"
+	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/credtest"
+	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/hypervisor"
+	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/ping"
+	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/snmp"
+	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/transport"
 )
 
 func Collectors(executor transport.Executor, credentials transport.Credentials) map[hostmonitor.Group]hostmonitor.Collector {

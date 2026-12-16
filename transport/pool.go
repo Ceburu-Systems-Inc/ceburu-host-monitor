@@ -6,7 +6,7 @@ import (
 	"sync"
 	"time"
 
-	hostmonitor "github.com/ceburu/ceburu-host-monitor"
+	hostmonitor "github.com/Ceburu-Systems-Inc/ceburu-host-monitor"
 )
 
 // A target may list several credential names. They are tried in turn, only when the failure is an

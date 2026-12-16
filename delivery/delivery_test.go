@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	hostmonitor "github.com/ceburu/ceburu-host-monitor"
+	hostmonitor "github.com/Ceburu-Systems-Inc/ceburu-host-monitor"
 )
 
 func batch(id string) hostmonitor.Batch {

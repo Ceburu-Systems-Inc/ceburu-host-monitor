@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	hm "github.com/ceburu/ceburu-host-monitor"
+	hm "github.com/Ceburu-Systems-Inc/ceburu-host-monitor"
 	logs "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	metrics "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	metricdata "go.opentelemetry.io/proto/otlp/metrics/v1"

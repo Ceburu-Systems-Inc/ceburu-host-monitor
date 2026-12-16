@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	hm "github.com/ceburu/ceburu-host-monitor"
+	hm "github.com/Ceburu-Systems-Inc/ceburu-host-monitor"
 	metricscollector "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	"google.golang.org/protobuf/proto"
 )

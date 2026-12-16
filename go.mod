@@ -1,4 +1,4 @@
-module github.com/ceburu/ceburu-host-monitor
+module github.com/Ceburu-Systems-Inc/ceburu-host-monitor
 
 go 1.25.0
 

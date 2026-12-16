@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	hostmonitor "github.com/ceburu/ceburu-host-monitor"
+	hostmonitor "github.com/Ceburu-Systems-Inc/ceburu-host-monitor"
 )
 
 func TestWMIRejectsNonCIMGroupsAndKeepsSecretsOffArguments(t *testing.T) {

@@ -10,7 +10,7 @@ import (
 	"net"
 	"time"
 
-	hostmonitor "github.com/ceburu/ceburu-host-monitor"
+	hostmonitor "github.com/Ceburu-Systems-Inc/ceburu-host-monitor"
 )
 
 // The probe shape of the C++ agent's default ping monitoring.

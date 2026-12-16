@@ -14,8 +14,8 @@ import (
 	"strings"
 	"unicode/utf16"
 
-	hostmonitor "github.com/ceburu/ceburu-host-monitor"
-	"github.com/ceburu/ceburu-host-monitor/transport"
+	hostmonitor "github.com/Ceburu-Systems-Inc/ceburu-host-monitor"
+	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/transport"
 )
 
 // Scripts run on the monitored machine: PowerShell over WinRM/WMI or locally, Python 3 over SSH or locally.

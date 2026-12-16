@@ -17,7 +17,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/ceburu/ceburu-host-monitor/service"
+	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/service"
 )
 
 func TestFinishRunPreservesFatalErrorsDuringCancellation(t *testing.T) {

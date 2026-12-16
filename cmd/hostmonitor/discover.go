@@ -5,7 +5,7 @@ import (
 	"io"
 	"strings"
 
-	"github.com/ceburu/ceburu-host-monitor/sweep"
+	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/sweep"
 )
 
 // printDiscovery lists everything known, one device per line.

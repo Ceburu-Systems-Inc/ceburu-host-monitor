@@ -18,10 +18,10 @@ import (
 	ber "github.com/go-asn1-ber/asn1-ber"
 	"github.com/miekg/dns"
 
-	hm "github.com/ceburu/ceburu-host-monitor"
-	"github.com/ceburu/ceburu-host-monitor/collectors"
-	"github.com/ceburu/ceburu-host-monitor/credtest"
-	"github.com/ceburu/ceburu-host-monitor/transport"
+	hm "github.com/Ceburu-Systems-Inc/ceburu-host-monitor"
+	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/collectors"
+	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/credtest"
+	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/transport"
 )
 
 func TestSeventyPersistentFileChangesAndNoDuplicateChanges(t *testing.T) {

@@ -16,11 +16,11 @@ import (
 	"github.com/go-ldap/ldap/v3"
 	"github.com/google/uuid"
 
-	hostmonitor "github.com/ceburu/ceburu-host-monitor"
-	"github.com/ceburu/ceburu-host-monitor/asset"
-	"github.com/ceburu/ceburu-host-monitor/credtest"
-	"github.com/ceburu/ceburu-host-monitor/discovery"
-	"github.com/ceburu/ceburu-host-monitor/transport"
+	hostmonitor "github.com/Ceburu-Systems-Inc/ceburu-host-monitor"
+	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/asset"
+	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/credtest"
+	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/discovery"
+	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/transport"
 )
 
 var ErrLimit = errors.New("inventory limit exceeded")

@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	hm "github.com/ceburu/ceburu-host-monitor"
+	hm "github.com/Ceburu-Systems-Inc/ceburu-host-monitor"
 )
 
 func iisRecords(at time.Time) []hm.Record {

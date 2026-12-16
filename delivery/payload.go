@@ -26,8 +26,8 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
-	hm "github.com/ceburu/ceburu-host-monitor"
-	hostmonitor "github.com/ceburu/ceburu-host-monitor"
+	hm "github.com/Ceburu-Systems-Inc/ceburu-host-monitor"
+	hostmonitor "github.com/Ceburu-Systems-Inc/ceburu-host-monitor"
 )
 
 // PermanentError requires operator repair; retrying the same OTLP request is unsafe.
@@ -433,7 +433,7 @@ func newOTLPBatch(b hm.Batch) (otlpBatch, error) {
 		return otlpBatch{}, &PermanentError{Code: "invalid_timestamp"}
 	}
 	at := uint64(b.ObservedAt.UnixNano())
-	scope := &common.InstrumentationScope{Name: "github.com/ceburu/ceburu-host-monitor", Version: hm.SchemaVersion}
+	scope := &common.InstrumentationScope{Name: "github.com/Ceburu-Systems-Inc/ceburu-host-monitor", Version: hm.SchemaVersion}
 	var entries []*logs.LogRecord
 	addLog := func(kind string, value any) error {
 		body, err := json.Marshal(value)

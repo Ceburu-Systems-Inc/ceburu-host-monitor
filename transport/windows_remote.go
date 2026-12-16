@@ -10,7 +10,7 @@ import (
 	"strings"
 	"unicode/utf16"
 
-	hostmonitor "github.com/ceburu/ceburu-host-monitor"
+	hostmonitor "github.com/Ceburu-Systems-Inc/ceburu-host-monitor"
 )
 
 // WinRM is reached one way only: the probe, which must run on Windows, starts powershell.exe and

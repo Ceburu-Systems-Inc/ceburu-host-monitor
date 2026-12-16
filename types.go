@@ -7,12 +7,12 @@ import (
 	"encoding/json"
 	"time"
 
-	"github.com/ceburu/ceburu-host-monitor/asset"
+	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/asset"
 )
 
 const SchemaVersion = "1.0.0"
 
-// Version is the build version sent as service.version; set it with -ldflags "-X github.com/ceburu/ceburu-host-monitor.Version=1.2.3".
+// Version is the build version sent as service.version; set it with -ldflags "-X github.com/Ceburu-Systems-Inc/ceburu-host-monitor.Version=1.2.3".
 var Version = "dev"
 
 type Group string

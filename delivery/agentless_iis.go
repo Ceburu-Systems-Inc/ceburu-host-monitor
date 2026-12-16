@@ -8,7 +8,7 @@ import (
 
 	common "go.opentelemetry.io/proto/otlp/common/v1"
 
-	hm "github.com/ceburu/ceburu-host-monitor"
+	hm "github.com/Ceburu-Systems-Inc/ceburu-host-monitor"
 )
 
 // iisFacts is the IIS role of a host, carried on the resource of every batch of that host the way

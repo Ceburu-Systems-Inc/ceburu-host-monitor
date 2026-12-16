@@ -5,8 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/ceburu/ceburu-host-monitor/asset"
-	"github.com/ceburu/ceburu-host-monitor/discovery"
+	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/asset"
+	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/discovery"
 )
 
 func id(kind, value string, authenticated bool) asset.Identifier {

@@ -6,7 +6,7 @@ import (
 	"sort"
 	"strings"
 
-	hm "github.com/ceburu/ceburu-host-monitor"
+	hm "github.com/Ceburu-Systems-Inc/ceburu-host-monitor"
 )
 
 const mib = 1 << 20

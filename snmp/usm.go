@@ -4,7 +4,7 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/ceburu/ceburu-host-monitor/transport"
+	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/transport"
 	"github.com/gosnmp/gosnmp"
 )
 

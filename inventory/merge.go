@@ -7,8 +7,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/ceburu/ceburu-host-monitor/asset"
-	"github.com/ceburu/ceburu-host-monitor/discovery"
+	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/asset"
+	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/discovery"
 	"github.com/google/uuid"
 )
 
