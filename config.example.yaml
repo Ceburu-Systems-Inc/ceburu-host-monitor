@@ -1,0 +1,369 @@
+# =====================================================================================================
+# Ceburu host monitor - complete configuration reference
+# =====================================================================================================
+# Every supported option is listed here, set to its default unless noted. In a real config, keep only
+# collector_id, credentials, targets and the values you change: anything left out takes the default shown here.
+#
+# Rules that apply everywhere:
+#   - A device never names its own login. Every login is listed once, under the top-level credentials
+#     key, by the kind of device it opens; discovery and monitoring both use it.
+#   - Durations are strings: 500ms, 30s, 5m, 1h. Byte sizes are plain integers (268435456 = 256 MiB).
+#   - Unknown keys, duplicate keys, YAML anchors/aliases and multiple documents are rejected, so a
+#     typo fails loudly instead of being ignored.
+#   - No logins in this file. credentials names logins that are resolved at run time (see "Credentials"
+#     below). The one secret it may hold is output.token, the ingest key; output.token_env keeps even that out. All addresses and names below are documentation placeholders.
+#
+# Validate and list what each target collects:  hostmonitor -config my.yaml -check
+# Poll everything once and write telemetry.jsonl: hostmonitor -config my.yaml -once
+# Try one target and group:                       hostmonitor -config my.yaml -once -target this-host -group system
+# =====================================================================================================
+
+# Stable ID of the agent or probe running the monitor; stamped on every batch. Required, at most 256
+# bytes. Must equal the config's agent_id: the heartbeat sends it as agent.id. The Ceburu Host Agent
+# fills it with the host name when it is missing.
+collector_id: site-probe-01
+
+# Where change baselines (hashes) and event cursors are saved, so a restart neither re-sends all
+# inventory nor re-reads old events. Empty = keep state in memory only (everything counts as new after
+# a restart). Holds hashes and cursors only, never collected values or credentials.
+state_path: state/host-state.json
+
+# How often that state file is rewritten while running (it is also saved on shutdown). Default 1m.
+state_save_interval: 1m
+
+# Groups paused for every target, even targets that list them in their own groups. A paused group keeps
+# its baseline, so resuming it does not report everything as changed. Default: none.
+# Allowed: any group name from the schedules list below.
+disabled_groups: []
+
+# exclude_devices: devices kept out of monitoring, whether written by hand or found by discovery. Discovery
+# still finds, classifies and reports them up or down, and may read them over SNMP, but never logs in to one
+# over SSH, WinRM or WMI. An excluded device is not collected from; it reports the status "ignored" (an
+# operator's choice, not a failure) and stays listed, so removing the entry resumes monitoring at the next
+# start. An entry is:
+#   an exact IP, hostname or target id                     10.0.0.5, pm-04   (case does not matter)
+#   a wildcard, * for any run and ? for one character      "printer-*", "*.lab.internal"
+#   an IPv4 CIDR, applied to IP addresses only             10.0.1.0/24
+# A hostname is matched from a target's hostname label, which discovered devices carry once a login worked.
+exclude_devices: []
+
+# -----------------------------------------------------------------------------------------------------
+# schedules: how each group is polled. One entry per group; an entry you write only replaces the fields
+# you set (services: {interval: 1m} keeps the 20s timeout and changes_only).
+#   interval      time between polls of that group on each target. Lower = fresher data, more load.
+#   timeout       a poll that runs longer is cancelled and reported as collection_timeout.
+#   changes_only  true: inventory rows are sent only when added, changed or removed (metrics on a row
+#                 are still sent every poll). false: every row is sent every poll.
+# The first poll of a group always sends everything as the baseline.
+# -----------------------------------------------------------------------------------------------------
+schedules:
+  # Measured state: CPU, memory, uptime, volumes, interface counters, process table.
+  system:          {interval: 30s, timeout: 20s, changes_only: false}
+  storage:         {interval: 30s, timeout: 20s, changes_only: false}
+  network:         {interval: 30s, timeout: 20s, changes_only: false}
+  processes:       {interval: 30s, timeout: 20s, changes_only: false}
+  # Configuration that changes rarely: sent only on change.
+  services:        {interval: 30s, timeout: 20s, changes_only: true}
+  files:           {interval: 30s, timeout: 20s, changes_only: true}   # needs options.files
+  registry:        {interval: 30s, timeout: 20s, changes_only: true}   # Windows; needs options.registry_paths
+  # Opt-in collectors, every 5 minutes.
+  iis:             {interval: 5m, timeout: 20s, changes_only: false}   # Windows hosts with IIS
+  hypervisor:      {interval: 5m, timeout: 20s, changes_only: false}   # needs options.hypervisor or transport vsphere
+  ldap_response:   {interval: 5m, timeout: 20s, changes_only: false}   # needs options.ldap
+  dns_response:    {interval: 5m, timeout: 20s, changes_only: false}   # needs options.dns
+  ping:            {interval: 30s, timeout: 20s, changes_only: false}  # ICMP echo; default for snmp targets, else name it in groups
+
+# -----------------------------------------------------------------------------------------------------
+# credentials: the logins, by kind of device. Names only; the secrets are resolved at run time (see
+# "Credentials" at the end). One place for everything: a target or a discovered device is tried only
+# with the list for its transport, never with a login meant for another kind of device. Each list is
+# tried in order, and only when the device rejects the login; the one that worked is remembered per
+# device (and saved in the state file) and tried first from then on. If every one is rejected the device
+# is left alone for 5 minutes, doubling to 6 hours, so a wrong list cannot lock an account out. Up to 16
+# names per list, no duplicates. A transport used by a target needs its list; discovery without a list for
+# a device's type finds and tracks that device but does not log in.
+#   windows   winrm and wmi targets (and Hyper-V hosts)
+#   linux     ssh targets (and libvirt hosts)
+#   snmp      snmp targets
+#   vsphere   vsphere targets
+#   ldap      the bind used by the ldap_response group
+# -----------------------------------------------------------------------------------------------------
+credentials:
+  windows: [WINDOWS_MONITOR]
+  linux: [LINUX_MONITOR]
+  snmp: [NETWORK_MONITOR]
+  vsphere: [VSPHERE_MONITOR]
+  ldap: [AD_READER]
+
+# -----------------------------------------------------------------------------------------------------
+# winrm: how every winrm target, and discovery, connects. One block for all of them, like the agent's
+# winrm protocol settings (useSsl, certificateValidation).
+#                           WinRM goes through the probe's Windows PowerShell, so the probe must be Windows.
+#   use_ssl                 true (default): HTTPS on port 5986. false: HTTP on 5985; PowerShell encrypts
+#                           the messages itself, so targets need no AllowUnencrypted, but an address
+#                           outside the probe's domain must be in the probe's WinRM TrustedHosts list.
+#                           A target's own port, if set, still wins. Discovery follows it:
+#                           with true a host is WinRM when 5986 is open, with false when 5985 is open.
+#   certificate_validation  HTTPS only. full (default): the listener certificate must be trusted by the
+#                           probe's Windows certificate store and match the address.
+#                           none: accept any certificate; for a trusted lab network only.
+# -----------------------------------------------------------------------------------------------------
+winrm:
+  use_ssl: true
+  certificate_validation: full
+
+# -----------------------------------------------------------------------------------------------------
+# limits: resource budgets. The defaults suit one host up to a few thousand targets; raise workers
+# for large agentless probes (see README, "Probe sizing").
+# -----------------------------------------------------------------------------------------------------
+limits:
+  workers: 16                 # polls running at once, all protocols together. 1-256.
+  protocol_workers:           # per-protocol cap within workers. 1-256 each; unlisted protocols use workers.
+    local: 2                  #   PowerShell/Python children on this machine; keep low on small hosts
+    ssh: 8
+    winrm: 8
+    wmi: 4
+    snmp: 8
+    # vsphere: 4
+  max_targets: 10000          # targets allowed in this config. 1-100000.
+  max_tasks: 150000           # targets x groups. 1-1500000.
+  max_records: 4096           # rows one poll may return; more are cut and the poll marked partial. 1-100000.
+  max_output_bytes: 2097152   # raw collector output per poll (2 MiB). 256 B - 64 MiB.
+  max_batch_bytes: 4194304    # one encoded telemetry batch (4 MiB). 256 B - 64 MiB.
+  max_state_entries: 500000   # change-hash entries kept across all tasks; full = state_capacity errors.
+  max_state_bytes: 134217728  # memory and file size of that state (128 MiB). 1 KiB - 4 GiB.
+  max_heap_bytes: 268435456   # skip polls (memory_pressure) while the Go heap is above this. 0 = no check.
+  shutdown_timeout: 30s       # how long Stop waits for running polls before giving up.
+
+# -----------------------------------------------------------------------------------------------------
+# targets: what to monitor. Each target is one device; each of its groups becomes a polled task.
+# Fields common to every target:
+#   id              stable device ID, unique in this file, at most 256 bytes. Keep it across restarts and
+#                   address changes: it keys the change baseline.
+#   class           device role for inventory: server, workstation, domain_controller, network_device,
+#                   firewall, wireless, printer, iot, hypervisor, virtual_machine, unknown. Optional.
+#   os              linux, windows, darwin, freebsd, network (SNMP devices) or esxi (vSphere).
+#   transport       local   this machine; no address or credentials
+#                   ssh     Linux/Unix over SSH (port 22); the host key is not verified, like the agent
+#                   winrm   Windows over PowerShell remoting: HTTPS 5986 by default; see the winrm block above
+#                   wmi     Windows over DCOM; only when the monitor itself runs on Windows; groups
+#                           system, storage, processes, services; no custom port
+#                   snmp    network devices, SNMPv3 AuthPriv by default (port 161)
+#                   vsphere ESXi or vCenter API over HTTPS (port 443)
+#   address         host name or IP; required for every transport except local.
+#   port            only when the service is not on its default port. 1-65535.
+#   (no credential field: the login comes from the top-level credentials section, by transport)
+#   groups          what to collect. Omit to collect every group the OS supports (files, registry,
+#                   hypervisor, ldap_response and dns_response still need their options). snmp targets
+#                   default to [system, storage, network, ping], vsphere targets to [hypervisor].
+#   intervals       per-target override of a group's schedule interval, e.g. {services: 5m}.
+#   disabled_groups groups paused on this target only.
+#   labels          free-form key/values copied onto every batch (site, owner, environment). Never secrets.
+#   options         group-specific settings, shown where they apply below.
+# -----------------------------------------------------------------------------------------------------
+targets:
+  # This machine (agent-based). Native Go collects system, storage, network, processes and
+  # Windows services; other groups use PowerShell (Windows) or Python 3 (Linux). The local OS is
+  # detected at run time, but os must still name it.
+  - id: this-host
+    class: server
+    os: windows
+    transport: local
+    labels: {site: hq, environment: production}
+    groups: [system, storage, network, processes, services, files, registry]
+    options:
+      files:                                 # files group: exact paths; SHA-256 for files up to 16 MiB. Max 256.
+        - C:\Windows\System32\drivers\etc\hosts
+      registry_paths:                        # registry group (Windows): HKLM: or HKCU: keys; values hashed. Max 256.
+        - HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion
+
+  # A Linux server over SSH (agentless). The target needs python3 (or RHEL's platform-python) for the
+  # full set of groups; without Python, system, storage, network, processes and services still work.
+  - id: linux-web-01
+    class: server
+    os: linux
+    transport: ssh
+    address: 192.0.2.10
+    # port: 2222
+    groups: [system, storage, network, processes, services, files]
+    intervals: {services: 5m}
+    options:
+      files: [/etc/ssh/sshd_config, /etc/passwd]
+
+  # A Windows server over WinRM, including IIS.
+  - id: windows-app-01
+    class: server
+    os: windows
+    transport: winrm
+    address: windows-app-01.example.test   # must match the server certificate
+    groups: [system, storage, network, services, iis]
+
+  # A Windows server over WMI/DCOM, for hosts without WinRM.
+  - id: windows-legacy-01
+    class: server
+    os: windows
+    transport: wmi
+    address: 192.0.2.30
+    groups: [system, storage, processes, services]
+
+  # A switch over SNMP. v3 AuthPriv is the default and the recommended setting.
+  - id: switch-01
+    class: network_device
+    os: network
+    transport: snmp
+    address: 192.0.2.20
+    options:
+      snmp_version: "3"                # "3" (default) or "2c" (community string, sent in clear text)
+      # The v3 security level and protocols belong to the login, not the device: see "Credentials" below.
+      # snmp_context: vlan-10          # SNMPv3 context name, when the device needs one
+
+  # ESXi or vCenter over the vSphere API: hosts, VMs and datastores.
+  - id: vcenter-01
+    class: hypervisor
+    os: esxi
+    transport: vsphere
+    address: vcenter.example.test
+
+  # Hyper-V host: the hypervisor group runs PowerShell on it.
+  - id: hyperv-01
+    class: hypervisor
+    os: windows
+    transport: winrm
+    address: hyperv-01.example.test
+    groups: [system, hypervisor]
+    options:
+      hypervisor: hyperv               # hyperv (Windows) or libvirt (Linux); default from os
+
+  # KVM/QEMU or Xen host through libvirt's read-only virsh.
+  - id: kvm-01
+    class: hypervisor
+    os: linux
+    transport: ssh
+    address: 192.0.2.40
+    groups: [system, hypervisor]
+    options:
+      hypervisor: libvirt
+      libvirt_uri: qemu:///system      # qemu:///system (default), qemu:///session or xen:///system
+
+  # Domain controller health, timed from this probe: an LDAP bind plus one read, and a DNS lookup.
+  - id: dc-01
+    class: domain_controller
+    os: windows
+    transport: winrm
+    address: dc01.example.test
+    groups: [system, services, ldap_response, dns_response]
+    intervals: {ldap_response: 1m}
+    options:
+      ldap:
+        host: dc01.example.test        # required
+        # port: 636                    # default 636 (LDAPS), or 389 with start_tls
+        start_tls: false               # true: plain LDAP on 389 upgraded with StartTLS
+        base_dn: ""                    # empty reads RootDSE; or e.g. DC=example,DC=test
+      dns:
+        server: 192.0.2.53             # required; a literal IP of the DNS server to ask
+        # port: 53                     # default 53
+        name: _ldap._tcp.dc._msdcs.example.test   # required
+        type: SRV                      # A (default), AAAA or SRV
+
+# -----------------------------------------------------------------------------------------------------
+# output: where telemetry goes when the monitor runs standalone (cmd/hostmonitor) or inside the Ceburu
+# Host Agent. Without an endpoint, batches are written to a rotating local JSONL file.
+# -----------------------------------------------------------------------------------------------------
+output:
+  # endpoint: https://ingest.example.test/v1/host   # HTTPS URL; no credentials or query string in it
+  format: json                # json (Ceburu native), otlp_json or otlp_protobuf (OTLP adds /v1/logs and /v1/metrics)
+  allow_http: false           # true permits a plain http:// endpoint (test labs only)
+  gzip: true                  # compress request bodies
+  # token_env: CEBURU_INGEST_TOKEN   # name of the environment variable holding the bearer token
+  # token: <ingest key>             # or the bearer token itself, in this file; not together with token_env.
+                                    # Keep a file that holds it readable only by the account the agent runs as.
+  # Ceburu ingestapi (OTLP, metrics only): metrics go to the endpoint plus /v1/metrics (the OTel
+  # collector's otlphttp exporter does the same), and no logs are sent. The key's app kind is
+  # asset_monitoring. config_id is added to every resource and must be the key's region id,
+  # <cust>_<region>_<12 hex>. collector_id (top of this file) must be the config's agent_id, because
+  # agentless.probe.alive is sent with it as agent.id every heartbeat_interval while config_id is set.
+  # allow_http stays false: the endpoint must be HTTPS, and the agent refuses to skip TLS verification.
+  # endpoint: https://<ingestapi-host>/api/otlp
+  # format: otlp_protobuf
+  # metrics_only: true
+  # config_id: "1_348_f4489ab7317f"
+  # heartbeat_interval: 15s   # 1s - 1h
+  # Request sizing. A request never exceeds max_items or either byte limit; a single poll larger than
+  # that is split across several requests.
+  max_items: 200              # records + changes per HTTP request (OTel send_batch_max_size). 1-10000.
+  max_payload_bytes: 262144   # request body before gzip (256 KiB). 256 B - 64 MiB.
+  max_wire_bytes: 262144      # request body after gzip (256 KiB). 256 B - 64 MiB.
+  max_response_bytes: 65536   # largest reply read from the receiver (64 KiB). 64 B - 4 MiB.
+  max_in_flight: 2            # batches being sent at once. 1-32.
+  timeout: 30s                # whole send of one request group, every split request included. 1ms-10m.
+  # Batching (OTel batch processor style; applies when an endpoint is set). Each poll of each target
+  # produces one small batch; queued batches are combined into one request instead of one request each.
+  send_batch_size: 200        # send as soon as this many records + changes are queued. 1 to max_items;
+                              # 1 sends every poll immediately. Larger = fewer, bigger requests.
+  batch_timeout: 1s           # otherwise send what is queued this long after the oldest batch arrived.
+                              # Up to 1m. Raise it to cut request rate; lower it for fresher data.
+                              # Combined requests: native json becomes NDJSON (one batch per line,
+                              # Content-Type application/x-ndjson); OTLP carries one resource per batch.
+  # With an endpoint, batches queue on disk first and a drain loop sends them, oldest first:
+  spool_max_bytes: 268435456  # disk cap for the queue (256 MiB); when full, the oldest batches are dropped
+                              # and counted. 1 MiB - 1 TiB. Size for the outage you want to ride out.
+  retry_initial: 1s           # first retry after a failed send; doubles each time. At least 1ms.
+  retry_max: 5m               # the retry delay stops growing here; retries never stop. Up to 1h.
+
+# -----------------------------------------------------------------------------------------------------
+# Discovery: find devices in network ranges, track up/down, and start monitoring the ones a login works on
+# -----------------------------------------------------------------------------------------------------
+# With discovery on, "targets" may be empty or hold only the devices you list by hand (those are never
+# added twice). Every device that answers is reported each status_interval as a "reachability" batch
+# (metrics up, probe_alive, consecutive_misses, rtt, open_ports; attributes address, status, os_guess,
+# banners, authenticated). A device that stops answering is marked down after down_after missed checks
+# in a row and stays in the list; it is never deleted. Probing is TCP only: a port that accepts or
+# refuses proves the host is alive, so a host whose every probed port is silently dropped looks down.
+# What the ports and banners suggest (5986 WinRM HTTPS, 135 WMI, SSH banner -> Linux) is only a guess;
+# the system collector logging in with a login from the credentials section confirms it.
+# Import file (optional): CSV, UTF-8, re-read every sweep, never changed by the agent.
+#     ip,mac,os_name,machine_id
+#     10.0.0.5,aa:bb:cc:dd:ee:ff,Windows Server 2019,9F3C...
+#     10.0.0.6,,Linux,
+# The header is optional (columns are then in that order) and may be in any order; blank lines and
+# lines starting with # are skipped; fields may be quoted. Each row must be ONE IPv4 address (a CIDR or a
+# host name is rejected). A listed host is probed every sweep and reported even if it never answers
+# (status "unreachable", with a reason). Discovery wins over the file: the file's OS fills in only when
+# discovery found none (os_source says which), and a disagreement in OS or machine_id is flagged in
+# import_comment. A MAC or machine id given for two hosts is kept for the first only. A missing file means
+# no import; an unreadable one or one with no usable row keeps the previous list. A host that stops
+# being listed is forgotten only if it never answered. Listed hosts are monitored only once a login works.
+# Run once and print the result:  hostmonitor -config my.yaml -discover
+discovery:
+  enabled: false
+  ranges: [192.0.2.0/24, 198.51.100.7]   # IPv4 CIDRs or single addresses
+  # import_file: imported-devices.csv     # optional list of single hosts, see below; ranges may then be empty
+  ports: [22, 80, 135, 443, 445, 902, 3389, 5985, 5986]   # banners are read on 22, 2222, 22222, 80, 8080, 443, 5985, 5986, 8443
+  interval: 1h             # full range sweep, finds new devices
+  status_interval: 1m      # re-checks known devices only
+  down_after: 3            # missed checks in a row before a device is down
+  workers: 128             # concurrent probes
+  probe_timeout: 1s
+  max_hosts: 4096          # addresses the ranges may expand to
+  targets_file: discovered-targets.json   # devices a login worked on, as targets; read on start
+  state_path: discovery-state.json        # what was seen, so up/down survives a restart
+  # groups: [system, storage, network]    # what to collect from discovered devices; default = all for the OS
+
+# -----------------------------------------------------------------------------------------------------
+# Credentials
+# -----------------------------------------------------------------------------------------------------
+# Each name under credentials is resolved at run time. Until the agent's credential store is wired in,
+# it reads environment variables named <NAME>_<FIELD>:
+#   LINUX_MONITOR_USERNAME, _PASSWORD or _PRIVATE_KEY (PEM text) with optional _PRIVATE_KEY_PASSPHRASE,
+#   WINDOWS_MONITOR_USERNAME, _PASSWORD; optional _TLS_CA_FILE for a private CA, _TLS_CERT_FILE and
+#                           _TLS_KEY_FILE for a client certificate
+#   NETWORK_MONITOR_SNMP_COMMUNITY (v2c), or an SNMPv3 user: _USERNAME, _SNMP_AUTH_PASSWORD, _SNMP_PRIVACY_PASSWORD
+#                           and optionally _SNMP_SECURITY_LEVEL  authPriv (default) | authNoPriv | noAuthNoPriv
+#                                          _SNMP_AUTH_PROTOCOL   SHA256 (default) | MD5 | SHA | SHA224 | SHA384 | SHA512
+#                                          _SNMP_PRIVACY_PROTOCOL AES (default, AES-128) | DES | AES192 | AES256 |
+#                                                                 AES192R | AES256R (R = Reeder key extension, Cisco IOS)
+#                           authNoPriv needs no privacy passphrase; noAuthNoPriv needs only the user name.
+#                           Passphrases must be at least 8 characters. For AES-192/256 the monitor tries both
+#                           key-extension schemes and remembers the one each device accepts.
+#   VSPHERE_MONITOR_USERNAME, _PASSWORD; optional _TLS_CA_FILE
+#   AD_READER_USERNAME, _PASSWORD; optional _TLS_CA_FILE

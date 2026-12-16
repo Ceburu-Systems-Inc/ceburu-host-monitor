@@ -1,0 +1,244 @@
+// Package service keeps discovery and monitoring running together and gives the host agent the
+// controls the backend uses: run discovery now, cancel it, reload the config, and read the status.
+package service
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"slices"
+	"sync"
+	"time"
+
+	hostmonitor "github.com/ceburu/ceburu-host-monitor"
+	"github.com/ceburu/ceburu-host-monitor/sweep"
+)
+
+// Service runs one config at a time. Reload swaps it for another.
+type Service struct {
+	Collectors map[hostmonitor.Group]hostmonitor.Collector
+	Sink       hostmonitor.Sink
+	Logger     *slog.Logger
+
+	reload chan hostmonitor.Config
+
+	mu     sync.Mutex
+	engine *sweep.Engine
+	runner *hostmonitor.Runner
+}
+
+// New returns a Service; Run starts it.
+func New(collectors map[hostmonitor.Group]hostmonitor.Collector, sink hostmonitor.Sink, logger *slog.Logger) *Service {
+	return &Service{Collectors: collectors, Sink: sink, Logger: logger, reload: make(chan hostmonitor.Config, 1)}
+}
+
+// NewEngine wires discovery to the same sink and collectors monitoring uses. The system collector is
+// what proves a login works: its answer confirms the guess and names the host.
+func NewEngine(cfg hostmonitor.Config, collectors map[hostmonitor.Group]hostmonitor.Collector, sink hostmonitor.Sink, logger *slog.Logger) (*sweep.Engine, error) {
+	store, err := sweep.OpenStore(cfg.Discovery.StatePath, max(cfg.Discovery.MaxHosts*2, 1024))
+	if err != nil {
+		return nil, err
+	}
+	skip := map[string]bool{}
+	for _, t := range cfg.Targets {
+		skip[t.Address] = true
+	}
+	return &sweep.Engine{Config: cfg.Discovery, Credentials: cfg.Credentials, WinRM: cfg.WinRM, CollectorID: cfg.CollectorID, Store: store, Sink: sink, Identify: collectors[hostmonitor.System], Logger: logger, Skip: skip, Exclude: cfg.ExcludeDevices}, nil
+}
+
+// WithDiscovered adds the devices discovery logged in to. Targets written by hand win: a discovered one
+// with the same ID or address is dropped, so nothing is monitored twice.
+func WithDiscovered(base hostmonitor.Config, engine *sweep.Engine) (hostmonitor.Config, error) {
+	found, err := sweep.LoadTargets(base.Discovery.TargetsFile)
+	if err != nil {
+		return base, err
+	}
+	cfg := base
+	cfg.Targets = slices.Clone(base.Targets)
+	for _, t := range found {
+		if engine.Skip[t.Address] || slices.ContainsFunc(base.Targets, func(m hostmonitor.Target) bool { return m.ID == t.ID }) {
+			continue
+		}
+		cfg.Targets = append(cfg.Targets, t)
+	}
+	return cfg, cfg.Validate()
+}
+
+// RunDiscovery starts a full sweep now. It returns sweep.ErrBusy if a pass is running, and an error
+// if the config has discovery off.
+func (s *Service) RunDiscovery() error {
+	engine := s.currentEngine()
+	if engine == nil {
+		return errors.New("discovery is not enabled in the config")
+	}
+	return engine.Request()
+}
+
+// CancelDiscovery stops a running pass and waits up to wait for it to end. It reports whether
+// discovery is idle.
+func (s *Service) CancelDiscovery(wait time.Duration) bool {
+	engine := s.currentEngine()
+	return engine == nil || engine.Cancel(wait)
+}
+
+// Reload replaces the running config. A config that does not validate is refused and the old one keeps
+// running; the newest of several quick reloads wins.
+func (s *Service) Reload(cfg hostmonitor.Config) error {
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	for {
+		select {
+		case s.reload <- cfg:
+			return nil
+		default:
+			select {
+			case <-s.reload:
+			default:
+			}
+		}
+	}
+}
+
+// Status is a snapshot of monitoring and discovery.
+type Status struct {
+	Summary          hostmonitor.Summary      `json:"summary"`
+	Tasks            []hostmonitor.TaskStatus `json:"tasks"`
+	DiscoveryEnabled bool                     `json:"discovery_enabled"`
+	DiscoveryRunning bool                     `json:"discovery_running"`
+}
+
+// Status reads the running config's tasks and discovery state.
+func (s *Service) Status() Status {
+	s.mu.Lock()
+	engine, runner := s.engine, s.runner
+	s.mu.Unlock()
+	var st Status
+	if runner != nil {
+		st.Summary, st.Tasks = runner.Summary(), runner.Status()
+	}
+	if engine != nil {
+		st.DiscoveryEnabled, st.DiscoveryRunning = true, engine.Running()
+	}
+	return st
+}
+
+func (s *Service) currentEngine() *sweep.Engine {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.engine
+}
+
+func (s *Service) set(engine *sweep.Engine, runner *hostmonitor.Runner) {
+	s.mu.Lock()
+	s.engine, s.runner = engine, runner
+	s.mu.Unlock()
+}
+
+// Run runs cfg until ctx ends, switching to a new config on each Reload. A runner has a fixed target
+// list, so when discovery logs in to a new device the runner is restarted with the longer list; its
+// saved state means no device starts over.
+func (s *Service) Run(ctx context.Context, cfg hostmonitor.Config) error {
+	for {
+		next, err := s.runConfig(ctx, cfg)
+		if err != nil || next == nil {
+			return err
+		}
+		cfg = *next
+	}
+}
+
+// runConfig returns the config to switch to when it ended because of a Reload, nil otherwise.
+func (s *Service) runConfig(ctx context.Context, base hostmonitor.Config) (*hostmonitor.Config, error) {
+	var engine *sweep.Engine
+	if base.Discovery.Enabled {
+		var err error
+		if engine, err = NewEngine(base, s.Collectors, s.Sink, s.Logger); err != nil {
+			return nil, err
+		}
+	}
+	defer s.set(nil, nil)
+	cfgCtx, stopConfig := context.WithCancel(ctx)
+	changed := make(chan struct{}, 1)
+	var background sync.WaitGroup
+	if engine != nil {
+		background.Add(1)
+		go func() {
+			defer background.Done()
+			engine.Run(cfgCtx, func() {
+				select {
+				case changed <- struct{}{}:
+				default:
+				}
+			})
+		}()
+	}
+	defer background.Wait()
+	defer stopConfig()
+	for {
+		cfg := base
+		if engine != nil {
+			var err error
+			if cfg, err = WithDiscovered(base, engine); err != nil {
+				return nil, err
+			}
+		}
+		runner, err := hostmonitor.New(cfg, s.Collectors, s.Sink, hostmonitor.WithLogger(s.Logger))
+		if err != nil {
+			return nil, err
+		}
+		s.set(engine, runner)
+		runCtx, stop := context.WithCancel(cfgCtx)
+		finished := make(chan error, 1)
+		go func() { finished <- runner.Run(runCtx) }()
+		select {
+		case <-changed:
+			stop()
+			if err = <-finished; !CancellationOnly(err) {
+				return nil, err
+			}
+		case next := <-s.reload:
+			stop()
+			if err = <-finished; !CancellationOnly(err) {
+				return nil, err
+			}
+			stopConfig()
+			background.Wait()
+			return &next, nil
+		case err = <-finished:
+			stop()
+			return nil, FinishRun(err)
+		case <-ctx.Done():
+			stop()
+			return nil, FinishRun(<-finished)
+		}
+	}
+}
+
+// FinishRun treats cancellation as success but keeps any other error joined to it, such as a failed
+// state save on the way out.
+func FinishRun(err error) error {
+	if CancellationOnly(err) {
+		return nil
+	}
+	return err
+}
+
+// CancellationOnly reports whether err is nothing but context cancellation.
+func CancellationOnly(err error) bool {
+	if err == nil || err == context.Canceled {
+		return true
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, child := range joined.Unwrap() {
+			if !CancellationOnly(child) {
+				return false
+			}
+		}
+		return true
+	}
+	if wrapped := errors.Unwrap(err); wrapped != nil {
+		return CancellationOnly(wrapped)
+	}
+	return false
+}
