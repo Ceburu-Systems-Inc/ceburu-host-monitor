@@ -277,6 +277,11 @@ func (h *HTTP) exportMany(ctx context.Context, batches []hm.Batch, raws [][]byte
 			if len(o.points) > 0 {
 				metricsRequest.ResourceMetrics = append(metricsRequest.ResourceMetrics, o.metrics(0, len(o.points)))
 			}
+			for _, m := range o.managed {
+				if len(m.points) > 0 {
+					metricsRequest.ResourceMetrics = append(metricsRequest.ResourceMetrics, m.metrics(0, len(m.points)))
+				}
+			}
 		}
 		for _, r := range []struct {
 			signal  string
@@ -415,6 +420,10 @@ func rejectSymlinks(path string) error {
 	return nil
 }
 
+func numberAttribute(key string, value float64) *common.KeyValue {
+	return &common.KeyValue{Key: key, Value: &common.AnyValue{Value: &common.AnyValue_DoubleValue{DoubleValue: value}}}
+}
+
 func textAttribute(key, value string) *common.KeyValue {
 	return &common.KeyValue{Key: key, Value: &common.AnyValue{Value: &common.AnyValue_StringValue{StringValue: value}}}
 }
@@ -426,6 +435,8 @@ type otlpBatch struct {
 	scope   *common.InstrumentationScope
 	entries []*logs.LogRecord
 	points  []*metrics.Metric
+	// managed are the hosts a vCenter batch collects, each with a resource of its own.
+	managed []otlpBatch
 }
 
 func newOTLPBatch(b hm.Batch) (otlpBatch, error) {
@@ -456,10 +467,17 @@ func newOTLPBatch(b hm.Batch) (otlpBatch, error) {
 		return otlpBatch{}, err
 	}
 	var points []*metrics.Metric
+	var managed []otlpBatch
 	seen := map[string]bool{}
 	mapped := legacyMapped(b)
 	if mapped {
-		points = legacyMetrics(b, batchRecords(b), at)
+		recs := batchRecords(b)
+		points = legacyMetrics(b, recs, at)
+		if vcenterBatch(b, recs) {
+			for _, h := range managedHosts(b, recs, at) {
+				managed = append(managed, otlpBatch{res: &resource.Resource{Attributes: h.attrs}, scope: scope, points: h.points})
+			}
+		}
 	}
 	addMetrics := func(record hm.Record) error {
 		if mapped || seen[record.ID] {
@@ -500,7 +518,7 @@ func newOTLPBatch(b hm.Batch) (otlpBatch, error) {
 			}
 		}
 	}
-	return otlpBatch{res: &resource.Resource{Attributes: legacyResource(b)}, scope: scope, entries: entries, points: points}, nil
+	return otlpBatch{res: &resource.Resource{Attributes: legacyResource(b)}, scope: scope, entries: entries, points: points, managed: managed}, nil
 }
 
 func (o otlpBatch) logs(start, end int) *logs.ResourceLogs {
@@ -548,6 +566,9 @@ func otlpSections(o otlpBatch, format string) []exportSection {
 			return otlpEncode(format, &metricscollector.ExportMetricsServiceRequest{ResourceMetrics: []*metrics.ResourceMetrics{o.metrics(start, end)}})
 		}})
 	}
+	for _, h := range o.managed {
+		sections = append(sections, otlpSections(h, format)...)
+	}
 	return sections
 }
 
@@ -559,6 +580,9 @@ func (h *HTTP) newBatch(b hm.Batch) (otlpBatch, error) {
 	}
 	if h.config.ConfigID != "" {
 		o.res.Attributes = append(o.res.Attributes, textAttribute("config_id", h.config.ConfigID))
+		for _, m := range o.managed {
+			m.res.Attributes = append(m.res.Attributes, textAttribute("config_id", h.config.ConfigID))
+		}
 	}
 	if h.config.MetricsOnly {
 		o.entries = nil

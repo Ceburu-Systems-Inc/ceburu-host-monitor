@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"slices"
 	"strconv"
@@ -36,7 +37,8 @@ type Engine struct {
 	CollectorID string
 	Store       *Store
 	Sink        hostmonitor.Sink
-	// Identify logs in to a candidate target with its credential pool (normally the system collector).
+	// Identify logs in to a candidate target with its credential pool: the system group, or the
+	// hypervisor group for a vSphere endpoint.
 	Identify hostmonitor.Collector
 	Probe    ProbeFunc
 	Logger   *slog.Logger
@@ -49,6 +51,20 @@ type Engine struct {
 	Exclude []string
 	// IdentifyWorkers bounds concurrent logins (default 8): each one may try several credentials.
 	IdentifyWorkers int
+
+	// VSphereProbe asks a device with 443 open whether it is ESXi or vCenter (default probeVSphere),
+	// only when credentials.vsphere names a login to try.
+	VSphereProbe func(ctx context.Context, ip string) string
+	// Guests lists the VM guests vCenters reported; each sweep checks their addresses when
+	// Config.VCenterGuests is set.
+	Guests func() []hostmonitor.VMGuest
+	// VSphere is the shared vsphere block: certificate_validation for the discovery login.
+	VSphere hostmonitor.VSphereConfig
+	// VCenterOwner returns the vCenter target whose inventory lists an address, or "". A device a
+	// vCenter owns is left to it: discovery does not log in to it.
+	VCenterOwner func(address string) string
+	// AwaitVCenters waits, bounded, until the monitored vCenters have listed the hosts they manage.
+	AwaitVCenters func(context.Context)
 
 	targetsMu sync.Mutex
 	listMu    sync.Mutex
@@ -108,6 +124,22 @@ func (e *Engine) Sweep(ctx context.Context) (Summary, error) {
 			add(ip)
 		}
 	}
+	// A VM none of whose guest addresses a range or the import file names is checked at its first
+	// address and, monitored, becomes a target of its own (vm:<instance uuid>); one that is named is
+	// that target, and its VM identity comes from the vCenter batch.
+	inScope := maps.Clone(have)
+	guests := map[string]hostmonitor.VMGuest{}
+	if e.Config.VCenterGuests && e.Guests != nil {
+		for _, g := range e.Guests() {
+			if len(g.IPs) == 0 || slices.ContainsFunc(g.IPs, func(ip string) bool { return inScope[ip] }) {
+				continue
+			}
+			if _, taken := guests[g.IPs[0]]; !taken {
+				guests[g.IPs[0]] = g
+				add(g.IPs[0])
+			}
+		}
+	}
 	// Known devices outside today's ranges are still checked, so a removed range does not freeze them.
 	for _, entry := range e.Store.All() {
 		add(entry.IP)
@@ -117,6 +149,18 @@ func (e *Engine) Sweep(ctx context.Context) (Summary, error) {
 		return summary, err
 	}
 	e.identifyAll(ctx, &summary)
+	for _, entry := range e.Store.All() {
+		g, guest := guests[entry.IP]
+		if !guest && (entry.VM == "" || e.Config.VCenterGuests && !inScope[entry.IP]) {
+			continue
+		}
+		e.Store.Update(entry.IP, func(en *Entry, _ bool) {
+			en.VM, en.VMHostname, en.SecondaryIPs = "", "", nil
+			if guest {
+				en.VM, en.VMHostname, en.SecondaryIPs = g.InstanceUUID, g.Hostname, slices.Clone(g.IPs[1:])
+			}
+		})
+	}
 	e.reconcile(list)
 	return summary, errors.Join(ctx.Err(), e.Store.Save())
 }
@@ -153,6 +197,16 @@ func (e *Engine) check(ctx context.Context, addresses []string, sweeping bool) (
 				host := probe(ctx, ip, e.Config.Ports, timeout)
 				if ctx.Err() != nil {
 					continue // a cancelled probe says nothing about the device
+				}
+				if known, _ := e.Store.Get(ip); sweeping && len(e.Credentials.VSphere) > 0 && slices.Contains(host.Open, 443) && vsphereDue(known, e.now()) {
+					vsphereProbe := e.VSphereProbe
+					if vsphereProbe == nil {
+						vsphereProbe = probeVSphere
+					}
+					host.VSphere = vsphereProbe(ctx, ip)
+					if ctx.Err() != nil {
+						continue
+					}
 				}
 				entry, transition, ok := e.apply(host, sweeping)
 				mu.Lock()
@@ -221,6 +275,16 @@ func (e *Engine) apply(host Host, sweeping bool) (Entry, string, bool) {
 				transition = "new"
 			} else if wasDown {
 				transition = "up"
+			}
+			if host.VSphere != "" {
+				if host.VSphere == vsphereUnreachable || host.VSphere == vsphereInconclusive {
+					en.VSphereFailures++
+				} else {
+					en.VSphereFailures = 0
+				}
+				en.VSphere, en.VSphereChecked = host.VSphere, now
+			} else if slices.Contains(host.Open, 443) {
+				host.VSphere = en.VSphere
 			}
 			// A short probe of a known device reports the same ports; keep the richest view.
 			if sweeping || created || len(host.Open) > 0 {
@@ -402,15 +466,46 @@ func boolValue(b bool) float64 {
 
 // identifyAll logs in to devices that answer, look monitorable and are not yet authenticated. The pool
 // itself backs off after every credential failed, so a locked-out device is not hammered each sweep.
+// vCenters go first: their logins list the hosts they manage, which are then left to them.
 func (e *Engine) identifyAll(ctx context.Context, summary *Summary) {
 	if e.Identify == nil {
 		return
 	}
-	var pending []Entry
+	var vcenters, others []Entry
 	for _, entry := range e.Store.All() {
 		if entry.Up && entry.Guess.Supported && !entry.Authenticated && !e.Skip[entry.IP] && len(e.attempts(entry)) > 0 {
-			pending = append(pending, entry)
+			if entry.VSphere == vsphereVCenter {
+				vcenters = append(vcenters, entry)
+			} else {
+				others = append(others, entry)
+			}
 		}
+	}
+	e.identifyEach(ctx, summary, vcenters)
+	if e.AwaitVCenters != nil && slices.ContainsFunc(others, func(entry Entry) bool { return entry.VSphere == vsphereESXi }) {
+		e.AwaitVCenters(ctx) // the monitored vCenters list their hosts before an ESXi host is logged in to
+	}
+	var pending []Entry
+	for _, entry := range others {
+		owner := ""
+		if e.VCenterOwner != nil {
+			owner = e.VCenterOwner(entry.IP)
+		}
+		if owner == "" {
+			pending = append(pending, entry)
+			continue
+		}
+		e.Store.Update(entry.IP, func(en *Entry, _ bool) { en.IdentifyCode = "vcenter_managed" })
+		if entry.IdentifyCode != "vcenter_managed" {
+			e.logger().Info("discovery_vcenter_managed", "address", entry.IP, "vcenter", owner)
+		}
+	}
+	e.identifyEach(ctx, summary, pending)
+}
+
+func (e *Engine) identifyEach(ctx context.Context, summary *Summary, pending []Entry) {
+	if len(pending) == 0 {
+		return
 	}
 	jobs := make(chan Entry)
 	var wg sync.WaitGroup
@@ -470,7 +565,8 @@ func (e *Engine) identify(ctx context.Context, entry Entry) bool {
 	target := e.candidate(entry)
 	hostname, machineID := "", ""
 	for _, record := range result.Records {
-		if name, ok := record.Attributes["hostname"].(string); ok && name != "" {
+		// A vCenter's own record names it; its managed hosts, listed after it, are other devices.
+		if name, _ := record.Attributes["hostname"].(string); name != "" || record.Attributes["kind"] == "vcenter" {
 			hostname = name
 			machineID, _ = record.Attributes["host_id"].(string)
 			break
@@ -516,7 +612,11 @@ func (e *Engine) identifyAs(ctx context.Context, entry *Entry) (hostmonitor.Resu
 	for _, version := range versions {
 		entry.SNMPVersion = version
 		attemptCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
-		result, err = e.Identify.Collect(attemptCtx, hostmonitor.Request{Target: e.candidate(*entry), Group: hostmonitor.System, MaxRecords: 16, MaxOutputBytes: 1 << 20})
+		group := hostmonitor.System
+		if entry.Guess.Transport == "vsphere" {
+			group = hostmonitor.Hypervisor
+		}
+		result, err = e.Identify.Collect(attemptCtx, hostmonitor.Request{Target: e.candidate(*entry), Group: group, MaxRecords: 16, MaxOutputBytes: 1 << 20})
 		cancel()
 		if (err == nil || len(result.Records) > 0) && ctx.Err() == nil {
 			break
@@ -527,8 +627,13 @@ func (e *Engine) identifyAs(ctx context.Context, entry *Entry) (hostmonitor.Resu
 
 // candidate builds the monitoring target for a classified device, with the logins for its transport.
 func (e *Engine) candidate(entry Entry) hostmonitor.Target {
-	return hostmonitor.Target{ID: entry.IP, Address: entry.IP, OS: entry.Guess.OS, Transport: entry.Guess.Transport, Port: entry.Guess.Port,
-		WinRM: e.WinRM.Settings(), CredentialRefs: slices.Clone(e.Credentials.For(entry.Guess.Transport)), Groups: slices.Clone(e.Config.Groups), Labels: map[string]string{"discovered": "true"}, Options: hostmonitor.TargetOptions{SNMPVersion: entry.SNMPVersion}}
+	groups := slices.Clone(e.Config.Groups)
+	if entry.Guess.Transport == "vsphere" {
+		groups = nil // a vSphere endpoint has only the hypervisor group
+	}
+	return hostmonitor.Target{ID: entry.IP, Address: entry.IP, Class: entry.Guess.Class, OS: entry.Guess.OS, Transport: entry.Guess.Transport, Port: entry.Guess.Port,
+		WinRM: e.WinRM.Settings(), CredentialRefs: slices.Clone(e.Credentials.For(entry.Guess.Transport)), Groups: groups, Labels: map[string]string{"discovered": "true"}, Options: hostmonitor.TargetOptions{SNMPVersion: entry.SNMPVersion},
+		VSphereSkipVerify: entry.Guess.Transport == "vsphere" && e.VSphere.SkipVerify()}
 }
 
 // Targets returns the devices a credential logged in to, working credential first. They stay in the
@@ -542,6 +647,16 @@ func (e *Engine) Targets() []hostmonitor.Target {
 		target := e.candidate(entry)
 		if entry.Hostname != "" {
 			target.Labels["hostname"] = entry.Hostname
+		}
+		if entry.VM != "" {
+			target.ID = hostmonitor.VCenterVMIDPrefix + entry.VM
+			target.Labels[hostmonitor.OriginLabel] = hostmonitor.OriginVCenterVM
+			if name, _, _ := strings.Cut(entry.VMHostname, "."); target.Labels["hostname"] == "" && name != "" {
+				target.Labels["hostname"] = name
+			}
+			if len(entry.SecondaryIPs) > 0 {
+				target.Labels["secondary_ips"] = strings.Join(entry.SecondaryIPs, ",")
+			}
 		}
 		out = append(out, target)
 	}

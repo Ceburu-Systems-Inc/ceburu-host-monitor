@@ -113,6 +113,15 @@ winrm:
   certificate_validation: full
 
 # -----------------------------------------------------------------------------------------------------
+# vsphere: how every vsphere target (ESXi or vCenter), and discovery, connects.
+#   certificate_validation  full (default): the certificate must be trusted by the probe (system roots
+#                           plus the login's _TLS_CA_FILE) and name the address; discovered devices are
+#                           reached by IP. none: accept any certificate; for a trusted lab network only.
+# -----------------------------------------------------------------------------------------------------
+vsphere:
+  certificate_validation: full
+
+# -----------------------------------------------------------------------------------------------------
 # limits: resource budgets. The defaults suit one host up to a few thousand targets; raise workers
 # for large agentless probes (see README, "Probe sizing").
 # -----------------------------------------------------------------------------------------------------
@@ -141,7 +150,8 @@ limits:
 #   id              stable device ID, unique in this file, at most 256 bytes. Keep it across restarts and
 #                   address changes: it keys the change baseline.
 #   class           device role for inventory: server, workstation, domain_controller, network_device,
-#                   firewall, wireless, printer, iot, hypervisor, virtual_machine, unknown. Optional.
+#                   firewall, wireless, printer, iot, hypervisor (ESXi), virtualization_manager (vCenter),
+#                   virtual_machine, unknown. Optional.
 #   os              linux, windows, darwin, freebsd, network (SNMP devices) or esxi (vSphere).
 #   transport       local   this machine; no address or credentials
 #                   ssh     Linux/Unix over SSH (port 22); the host key is not verified, like the agent
@@ -217,9 +227,9 @@ targets:
       # The v3 security level and protocols belong to the login, not the device: see "Credentials" below.
       # snmp_context: vlan-10          # SNMPv3 context name, when the device needs one
 
-  # ESXi or vCenter over the vSphere API: hosts, VMs and datastores.
+  # vCenter over the vSphere API: hosts, VMs and datastores. A standalone ESXi host is class: hypervisor.
   - id: vcenter-01
-    class: hypervisor
+    class: virtualization_manager
     os: esxi
     transport: vsphere
     address: vcenter.example.test
@@ -338,6 +348,7 @@ discovery:
   enabled: false
   ranges: [192.0.2.0/24, 198.51.100.7]   # IPv4 CIDRs or single addresses
   # import_file: imported-devices.csv     # optional list of single hosts, see below; ranges may then be empty
+  # vcenter_guests: true                  # also check the Windows/Linux VM guests a monitored vCenter reports
   ports: [22, 80, 135, 443, 445, 902, 3389, 5985, 5986]   # banners are read on 22, 2222, 22222, 80, 8080, 443, 5985, 5986, 8443
   interval: 1h             # full range sweep, finds new devices
   status_interval: 1m      # re-checks known devices only

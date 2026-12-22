@@ -2,6 +2,7 @@ package sweep
 
 import (
 	hostmonitor "github.com/Ceburu-Systems-Inc/ceburu-host-monitor"
+	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/asset"
 	"slices"
 	"strconv"
 	"strings"
@@ -12,6 +13,8 @@ type Guess struct {
 	OS        string `json:"os"`        // windows, linux, network, esxi or "" when unknown
 	Transport string `json:"transport"` // ssh, winrm, wmi, snmp, vsphere or ""
 	Port      int    `json:"port,omitempty"`
+	// Class is set when the evidence names the kind of device, as the vSphere API does.
+	Class asset.Class `json:"class,omitempty"`
 	// Supported means a target can be built and logged in to automatically.
 	Supported bool   `json:"supported"`
 	Reason    string `json:"reason"`
@@ -37,6 +40,10 @@ func Classify(h Host, winrm hostmonitor.WinRMConfig) Guess {
 	ssh := strings.ToLower(h.Banners[sshPort])
 	web := strings.ToLower(h.Banners[443] + " " + h.Banners[5986] + " " + h.Banners[5985] + " " + h.Banners[80])
 	switch {
+	case h.VSphere == vsphereVCenter:
+		return Guess{OS: "esxi", Transport: "vsphere", Class: asset.VirtualizationManager, Supported: true, Reason: "the vSphere API identifies a vCenter Server"}
+	case h.VSphere == vsphereESXi:
+		return Guess{OS: "esxi", Transport: "vsphere", Class: asset.Hypervisor, Supported: true, Reason: "the vSphere API identifies an ESXi host"}
 	case strings.Contains(web, "esxi") || (open(902) && open(443)):
 		return Guess{OS: "esxi", Transport: "vsphere", Reason: "VMware ports/certificate; add a vsphere target by hand", Supported: false}
 	case winrm.UseSSL && open(5986):

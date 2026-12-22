@@ -116,6 +116,14 @@ winrm:
 
 For a private CA, set `WINDOWS_MONITOR_TLS_CA_FILE` instead of turning validation off.
 
+The top-level `vsphere` block does the same for every ESXi and vCenter target and for discovery, which
+reaches devices by IP address, so with `full` the certificate must name that address:
+
+```yaml
+vsphere:
+  certificate_validation: full # none = accept any certificate (lab use). full uses the system roots plus VSPHERE_MONITOR_TLS_CA_FILE
+```
+
 SSH does not verify the server's host key, like the Ceburu Host Agent's `StrictHostKeyChecking=no`, so no
 known_hosts file is needed. A password login is offered as both `password` and `keyboard-interactive`, so
 PAM-only hosts work.
@@ -129,8 +137,21 @@ topology, VMs (guest OS and IP, Tools, snapshots, storage, ballooned and swapped
 vSwitches, port groups, VMkernel adapters, HBAs, SCSI LUNs and multipath. One `QueryPerf` per host and one per 50 powered-on VMs (at
 most 500) adds the 20-second real-time counters: VM CPU ready and usage, network and worst disk latency; host swap, disk, kernel
 latency and network; per-vmnic traffic and errors; per-datastore read/write latency. A counter failure or cap leaves the batch
-`partial` instead of failing it. The delivered names are the `agentless.esxi.*` ones the asset backend reads. Against vCenter, host-level
-series and host inventory come from the first host by ID. vCenter appliance data (`agentless.vcenter.*`) is not collected.
+`partial` instead of failing it. The delivered names are the `agentless.esxi.*` ones the asset backend reads. A standalone ESXi host
+reads one sample of each counter per poll and is logged out after it. Through a vCenter (`class: virtualization_manager`), every host
+it manages becomes a resource of its own, linked to the vCenter, with its VMs, NICs, adapters and mounted datastores; an excluded host
+reports only its outcome and a disconnected one reads `non-monitoring`. Its counters cover the poll interval (up to fifteen samples,
+each series labelled with the window), and the session is kept for the next poll. The vCenter's own series (`agentless.vcenter.*`)
+come from the same login: its inventory, clusters, networks, uplinks, alarms, events and tasks, and its appliance's health and vMon
+services through the appliance API, with the appliance's operating system read over SSH when `credentials.linux` names a login.
+
+On a vCenter Server appliance (Linux with vMon and vpxd's configuration) the agent monitors the appliance itself with no target
+written: a vsphere target for its vCenter, at the name its certificate is issued to unless one is configured or discovered at one
+of its names, logs in with the `vsphere` list; a local target sends the operating system's groups and reads the vMon services
+locally (python3 and vmon-cli, part of the appliance), so no SSH login is needed. Both report one resource, the vCenter's, and its
+service totals count each vMon service once. A failed vSphere login fails only the vCenter's task. Discovery skips the appliance.
+Started before the appliance's HTTPS listener answers, the agent names the vCenter by its host name or address and switches to
+the certificate's name, without a restart, once the certificate can be read.
 
 ### Connectivity
 
@@ -210,12 +231,14 @@ its own devices (see `config.example.yaml`).
 - **Sweep** (every `interval`): probes each address by TCP on `ports`. An accepted or refused connection
   proves the host is alive. Banners (SSH, HTTP `Server`, TLS certificate subject) and the open ports give
   a guess of OS and transport: 5986 means WinRM HTTPS, 135 means WMI, an SSH banner means Linux (network
-  gear and ESXi are recognised but need a hand-written target).
-- **Login**: each device that looks monitorable is tried with the `credentials` list for the transport it was classified as (never another kind's); the system
-  collector confirms the guess. An SSH device whose OpenSSH banner names no distribution (appliances and
+  gear is recognised but needs a hand-written target). When `credentials.vsphere` names a login, a device
+  with 443 open is also asked, anonymously, whether it is ESXi or vCenter.
+- **Login**: each device that looks monitorable is tried with the `credentials` list for the transport it
+  was classified as (never another kind's); the system collector (the hypervisor collector for ESXi and
+  vCenter) confirms the guess. An SSH device whose OpenSSH banner names no distribution (appliances and
   NAS boxes look like that) is asked over SNMP first, with the `snmp` list; if SNMP does not answer, SSH
-  is tried as usual. Devices a login worked on are written to `targets_file` and polled like
-  any other target; the runner restarts itself when that list changes.
+  is tried as usual. Devices a login worked on are written to `targets_file` and polled like any other
+  target; the runner restarts itself when that list changes.
 - **Status** (every `status_interval`): re-probes known devices and writes a `reachability` batch per
   device: `up` (confirmed state), `probe_alive` (last probe), `consecutive_misses`, `rtt`, `open_ports`.
   `up` turns 0 after `down_after` missed checks and back to 1 on the first answer. Devices stay in
@@ -224,10 +247,22 @@ its own devices (see `config.example.yaml`).
   re-read every sweep. Listed hosts are always probed and reported, as `unreachable` while they have
   never answered. Discovery's findings win; the file only fills a missing OS and any disagreement is
   flagged in `import_comment`. A missing file means no import, and a broken one keeps the last good list.
+- **vCenter guests** (`discovery.vcenter_guests`, optional): every sweep also checks the guest addresses
+  of the running Windows and Linux VMs with VMware Tools that a monitored vCenter reported in the last
+  hour (never the vCenter's own appliance), so they are logged in to and monitored like any discovered
+  device. A guest whose address no range or import names becomes a target of its own,
+  `vm:<instance uuid>`; turning the option off makes it a plain device again.
 - `hostmonitor -config my.yaml -discover` does one sweep, prints the devices and exits.
 
-Limits: IPv4 only; the import file takes up to `max_hosts` rows (at most 262,144); no ICMP (so a host that drops every probed port reads as down); SNMP, ESXi and SSH on
-Windows are not logged in to automatically.
+Limits: IPv4 only; the import file takes up to `max_hosts` rows (at most 262,144); no ICMP (so a host that
+drops every probed port reads as down); SNMP and SSH on Windows are not logged in to automatically. ESXi
+and vCenter are, with the `vsphere` list, once an anonymous vSphere probe on 443 has confirmed them.
+vCenters are logged in to first, and discovery waits up to two minutes for the monitored ones to list
+their hosts: an ESXi host a monitored vCenter manages is collected only through it and never logged in to,
+whether discovered, imported or listed under `targets` (its status reads `vcenter_managed`, with no batch
+and no failure, or `vcenter_pending` while a monitored peer that may be its vCenter has not yet listed its
+hosts). That ownership is kept in the state file across restarts and vCenter outages, and ends when a
+vCenter inventory no longer lists the host or the vCenter is no longer monitored.
 
 ## Discovery and credential checks
 

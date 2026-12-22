@@ -2,8 +2,10 @@ package sweep
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"net"
+	"net/http"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -12,7 +14,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vmware/govmomi/simulator"
+
 	hostmonitor "github.com/Ceburu-Systems-Inc/ceburu-host-monitor"
+	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/asset"
 )
 
 func TestExpand(t *testing.T) {
@@ -139,6 +144,16 @@ func (f *fleet) probe(_ context.Context, ip string, _ []int, _ time.Duration) Ho
 		return h
 	}
 	return Host{IP: ip}
+}
+
+// vcenterAt is a vSphere probe that finds the vCenter at address and ESXi everywhere else.
+func vcenterAt(address string) func(context.Context, string) string {
+	return func(_ context.Context, ip string) string {
+		if ip == address {
+			return vsphereVCenter
+		}
+		return vsphereESXi
+	}
 }
 
 func newEngine(t *testing.T, f *fleet, identify hostmonitor.Collector) (*Engine, *memorySink) {
@@ -474,4 +489,238 @@ func TestRequestRunsASweepAndCancelStopsIt(t *testing.T) {
 	}
 	waitFor("requested sweep", func() bool { return probes.Load() > before })
 	close(release)
+}
+
+func TestAboutVerdictFromServiceContent(t *testing.T) {
+	for name, tc := range map[string]struct {
+		model *simulator.Model
+		want  string
+	}{"esxi": {simulator.ESX(), vsphereESXi}, "vcenter": {simulator.VPX(), vsphereVCenter}} {
+		t.Run(name, func(t *testing.T) {
+			if err := tc.model.Create(); err != nil {
+				t.Fatal(err)
+			}
+			defer tc.model.Remove()
+			tc.model.Service.TLS = &tls.Config{MinVersion: tls.VersionTLS12}
+			server := tc.model.Service.NewServer()
+			defer server.Close()
+			client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}}} // #nosec G402 -- test server
+			status, body, err := probeRequest(context.Background(), client, http.MethodPost, "https://"+server.URL.Host+"/sdk", retrieveServiceContent)
+			if err != nil || status != http.StatusOK {
+				t.Fatalf("status %d, %v", status, err)
+			}
+			if got, ok := aboutVerdict(body); !ok || got != tc.want {
+				t.Fatalf("verdict %q %v, want %q", got, ok, tc.want)
+			}
+		})
+	}
+	if _, ok := aboutVerdict([]byte("<html>login</html>")); ok {
+		t.Fatal("a page without about must not give a verdict")
+	}
+}
+
+func TestVSphereDue(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		entry Entry
+		want  bool
+	}{
+		{Entry{}, true},
+		{Entry{VSphere: vsphereVCenter, VSphereChecked: now}, true},
+		{Entry{VSphere: vsphereNone, VSphereChecked: now.Add(-24 * time.Hour)}, false},
+		{Entry{VSphere: vsphereNone, VSphereChecked: now.Add(-vsphereNegativeCache)}, true},
+		{Entry{VSphere: vsphereUnreachable, VSphereChecked: now.Add(-time.Hour), VSphereFailures: 1}, true},
+		{Entry{VSphere: vsphereUnreachable, VSphereChecked: now.Add(-time.Hour), VSphereFailures: 2}, false},
+		{Entry{VSphere: vsphereInconclusive, VSphereChecked: now.Add(-24 * time.Hour), VSphereFailures: 30}, true},
+	} {
+		if got := vsphereDue(tc.entry, now); got != tc.want {
+			t.Errorf("%+v: due %v, want %v", tc.entry, got, tc.want)
+		}
+	}
+}
+
+func TestClassifyVSphere(t *testing.T) {
+	vcenter := Classify(Host{Alive: true, Open: []int{443}, VSphere: vsphereVCenter}, hostmonitor.WinRMConfig{})
+	if vcenter.Transport != "vsphere" || vcenter.Class != asset.VirtualizationManager || !vcenter.Supported {
+		t.Fatalf("vcenter guess %+v", vcenter)
+	}
+	esxi := Classify(Host{Alive: true, Open: []int{443}, VSphere: vsphereESXi}, hostmonitor.WinRMConfig{})
+	if esxi.Transport != "vsphere" || esxi.Class != asset.Hypervisor || !esxi.Supported {
+		t.Fatalf("esxi guess %+v", esxi)
+	}
+}
+
+func TestVSphereProbeNeedsVSphereCredentials(t *testing.T) {
+	f := &fleet{hosts: map[string]Host{"10.0.0.3": {IP: "10.0.0.3", Alive: true, Open: []int{443}}}}
+	e, _ := newEngine(t, f, nil)
+	probed := 0
+	e.VSphereProbe = func(context.Context, string) string { probed++; return vsphereVCenter }
+	if _, err := e.Sweep(context.Background()); err != nil || probed != 0 {
+		t.Fatalf("probed %d times without credentials.vsphere: %v", probed, err)
+	}
+	e.Credentials.VSphere = []string{"V"}
+	if _, err := e.Sweep(context.Background()); err != nil || probed != 1 {
+		t.Fatalf("probed %d times with credentials.vsphere: %v", probed, err)
+	}
+}
+
+func TestDiscoveredVCenterTarget(t *testing.T) {
+	f := &fleet{hosts: map[string]Host{"10.0.0.3": {IP: "10.0.0.3", Alive: true, Open: []int{443}}}}
+	var asked hostmonitor.Request
+	e, _ := newEngine(t, f, hostmonitor.CollectorFunc(func(_ context.Context, req hostmonitor.Request) (hostmonitor.Result, error) {
+		asked = req
+		return hostmonitor.Result{Records: []hostmonitor.Record{
+			{ID: "vsphere:vcenter", Attributes: map[string]any{"kind": "vcenter", "hostname": "vcsa.lab.test"}},
+			{ID: "vsphere:HostSystem:host-1", Attributes: map[string]any{"kind": "hypervisor_host", "hostname": "esx1"}},
+		}}, nil
+	}))
+	e.Credentials.VSphere = []string{"V"}
+	e.VSphere = hostmonitor.VSphereConfig{CertificateValidation: "none"}
+	e.VSphereProbe = func(context.Context, string) string { return vsphereVCenter }
+	if _, err := e.Sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if asked.Group != hostmonitor.Hypervisor || !asked.Target.VSphereSkipVerify || asked.Target.Transport != "vsphere" {
+		t.Fatalf("login request %+v", asked)
+	}
+	targets := e.Targets()
+	if len(targets) != 1 || targets[0].Class != asset.VirtualizationManager || targets[0].Labels["hostname"] != "vcsa.lab.test" || len(targets[0].Groups) != 0 {
+		t.Fatalf("targets %+v", targets)
+	}
+}
+
+func TestVCenterGuestOutsideScopeBecomesItsOwnTarget(t *testing.T) {
+	f := &fleet{hosts: map[string]Host{
+		"10.0.0.2": {IP: "10.0.0.2", Alive: true, Open: []int{22}},
+		"10.0.9.5": {IP: "10.0.9.5", Alive: true, Open: []int{22}},
+		"10.0.0.3": {IP: "10.0.0.3", Alive: true, Open: []int{22}},
+	}}
+	identify := hostmonitor.CollectorFunc(func(context.Context, hostmonitor.Request) (hostmonitor.Result, error) {
+		return hostmonitor.Result{Records: []hostmonitor.Record{{ID: "h", Attributes: map[string]any{}}}}, nil
+	})
+	e, _ := newEngine(t, f, identify)
+	e.Config.VCenterGuests = true
+	e.Guests = func() []hostmonitor.VMGuest {
+		return []hostmonitor.VMGuest{
+			{InstanceUUID: "abc", Hostname: "web01.lab", IPs: []string{"10.0.9.5", "10.0.9.6"}},
+			{InstanceUUID: "in-range", IPs: []string{"10.0.9.7", "10.0.0.3"}},
+		}
+	}
+	if _, err := e.Sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	byAddress := map[string]hostmonitor.Target{}
+	for _, target := range e.Targets() {
+		byAddress[target.Address] = target
+	}
+	vm := byAddress["10.0.9.5"]
+	if vm.ID != hostmonitor.VCenterVMIDPrefix+"abc" || vm.Labels[hostmonitor.OriginLabel] != hostmonitor.OriginVCenterVM || vm.Labels["hostname"] != "web01" ||
+		vm.Labels["secondary_ips"] != "10.0.9.6" {
+		t.Fatalf("guest target %+v", vm)
+	}
+	if plain := byAddress["10.0.0.3"]; plain.ID != "10.0.0.3" || plain.Labels[hostmonitor.OriginLabel] != "" {
+		t.Fatalf("a guest whose address is in a range stays a plain target: %+v", plain)
+	}
+	if len(byAddress) != 3 {
+		t.Fatalf("targets %v", byAddress)
+	}
+	e.Config.VCenterGuests = false // turned off: the guest is a plain device again
+	if _, err := e.Sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if entry, _ := e.Store.Get("10.0.9.5"); entry.VM != "" || entry.VMHostname != "" {
+		t.Fatalf("VM identity kept with vcenter_guests off: %+v", entry)
+	}
+}
+
+func TestVCenterFirstDiscoveryLeavesManagedHostsAlone(t *testing.T) {
+	f := &fleet{hosts: map[string]Host{
+		"10.0.0.3": {IP: "10.0.0.3", Alive: true, Open: []int{443}},
+		"10.0.0.4": {IP: "10.0.0.4", Alive: true, Open: []int{443}},
+		"10.0.0.5": {IP: "10.0.0.5", Alive: true, Open: []int{443}},
+	}}
+	var mu sync.Mutex
+	var asked []string
+	owned := map[string]string{}
+	e, _ := newEngine(t, f, hostmonitor.CollectorFunc(func(_ context.Context, req hostmonitor.Request) (hostmonitor.Result, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		asked = append(asked, req.Target.Address)
+		kind := "hypervisor_host"
+		if req.Target.Address == "10.0.0.3" {
+			kind, owned["10.0.0.4"] = "vcenter", "10.0.0.3" // the vCenter's login lists the host it manages
+		}
+		return hostmonitor.Result{Records: []hostmonitor.Record{{ID: "r", Attributes: map[string]any{"kind": kind, "hostname": "h" + req.Target.Address}}}}, nil
+	}))
+	e.Credentials.VSphere = []string{"V"}
+	e.VSphereProbe = vcenterAt("10.0.0.3")
+	e.VCenterOwner = func(address string) string {
+		mu.Lock()
+		defer mu.Unlock()
+		return owned[address]
+	}
+	if _, err := e.Sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(asked) != 2 || asked[0] != "10.0.0.3" || slices.Contains(asked, "10.0.0.4") {
+		t.Fatalf("logins %v: the vCenter must go first and its managed host never", asked)
+	}
+	if entry, _ := e.Store.Get("10.0.0.4"); entry.Authenticated || entry.IdentifyCode != "vcenter_managed" {
+		t.Fatalf("managed entry %+v", entry)
+	}
+	ids := []string{}
+	for _, target := range e.Targets() {
+		ids = append(ids, target.ID)
+	}
+	if !slices.Equal(ids, []string{"10.0.0.3", "10.0.0.5"}) {
+		t.Fatalf("targets %v", ids)
+	}
+
+	// Once the vCenter no longer lists it, the host is logged in to like any other.
+	mu.Lock()
+	delete(owned, "10.0.0.4")
+	asked = nil
+	mu.Unlock()
+	if _, err := e.Sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(asked, []string{"10.0.0.4"}) {
+		t.Fatalf("logins after reconciliation %v", asked)
+	}
+}
+
+func TestDiscoveryWaitsForMonitoredVCenters(t *testing.T) {
+	f := &fleet{hosts: map[string]Host{
+		"10.0.0.3": {IP: "10.0.0.3", Alive: true, Open: []int{443}},
+		"10.0.0.4": {IP: "10.0.0.4", Alive: true, Open: []int{443}},
+		"10.0.0.5": {IP: "10.0.0.5", Alive: true, Open: []int{443}},
+	}}
+	var mu sync.Mutex
+	var asked []string
+	owned := map[string]string{}
+	e, _ := newEngine(t, f, hostmonitor.CollectorFunc(func(_ context.Context, req hostmonitor.Request) (hostmonitor.Result, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		asked = append(asked, req.Target.Address)
+		return hostmonitor.Result{Records: []hostmonitor.Record{{ID: "r", Attributes: map[string]any{"kind": "hypervisor_host", "hostname": "h" + req.Target.Address}}}}, nil
+	}))
+	e.Credentials.VSphere = []string{"V"}
+	e.Skip = map[string]bool{"10.0.0.3": true} // the vCenter is monitored, not discovered
+	e.VSphereProbe = vcenterAt("10.0.0.3")
+	e.VCenterOwner = func(address string) string {
+		mu.Lock()
+		defer mu.Unlock()
+		return owned[address]
+	}
+	e.AwaitVCenters = func(context.Context) {
+		mu.Lock()
+		defer mu.Unlock()
+		owned["10.0.0.4"] = "vc" // its first collection lists the host it manages
+	}
+	if _, err := e.Sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(asked, []string{"10.0.0.5"}) {
+		t.Fatalf("logins %v: the host the monitored vCenter manages was logged in to", asked)
+	}
 }

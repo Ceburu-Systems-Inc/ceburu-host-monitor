@@ -29,8 +29,15 @@ type pooledSSH struct {
 
 const sshIdle = 5 * time.Minute
 
-// SSH commands require a POSIX login shell. Every word is quoted independently.
+// SSH commands require a POSIX login shell: every word is quoted independently. A Raw command is the
+// remote command line as it is.
 func sshCommand(command Command) (string, error) {
+	if command.Raw {
+		if len(command.Args) > 0 || command.Program == "" || strings.ContainsAny(command.Program, "\x00\n") {
+			return "", ErrCommand
+		}
+		return command.Program, nil
+	}
 	words := append([]string{command.Program}, command.Args...)
 	for i, word := range words {
 		if strings.ContainsRune(word, 0) {

@@ -107,7 +107,7 @@ func run(args []string, stdout io.Writer) error {
 			return sweepErr
 		}
 	}
-	if engine != nil && !*once {
+	if !*once {
 		return service.FinishRun(service.New(collectors, out.Sink, logger).Run(ctx, cfg))
 	}
 	if engine != nil {
@@ -118,9 +118,6 @@ func run(args []string, stdout io.Writer) error {
 	runner, err := hostmonitor.New(cfg, collectors, out.Sink, hostmonitor.WithLogger(logger))
 	if err != nil {
 		return err
-	}
-	if !*once {
-		return service.FinishRun(runner.Run(ctx))
 	}
 	err = runner.RunOnce(ctx)
 	flushCtx, stop := context.WithTimeout(ctx, 30*time.Second)
@@ -169,6 +166,7 @@ func loadConfig(path, endpoint string, targets, groups []string) (hostmonitor.Co
 }
 
 func printTasks(w io.Writer, cfg hostmonitor.Config) error {
+	cfg = cfg.WithLocalVCenter()
 	tasks := 0
 	for _, t := range cfg.Targets {
 		groups := cfg.GroupsForTarget(t)

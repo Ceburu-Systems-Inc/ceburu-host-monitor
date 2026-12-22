@@ -2,6 +2,9 @@ package hypervisor
 
 import (
 	"fmt"
+	"math"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -14,12 +17,14 @@ import (
 // Host properties beyond "summary" that only feed derived inventory records. A host that
 // withholds one of them (permissions, disconnected) still yields its summary.
 var hostConfigPaths = []string{
-	"config.network.pnic", "config.network.vswitch", "config.network.portgroup", "config.network.vnic", "config.network.dnsConfig",
+	"config.network.pnic", "config.network.vswitch", "config.network.portgroup", "config.network.vnic", "config.network.dnsConfig", "config.network.ipRouteConfig",
 	"config.storageDevice.hostBusAdapter", "config.storageDevice.scsiLun", "config.storageDevice.multipathInfo",
+	"runtime.healthSystemRuntime.systemHealthInfo.numericSensorInfo", "runtime.healthSystemRuntime.hardwareStatusInfo", "hardware.biosInfo", "hardware.systemInfo",
+	"config.dateTimeInfo.timeZone.name", "config.dateTimeInfo.ntpConfig", "config.service.service", "config.firewall.defaultPolicy",
 }
 
 var optionalProperties = func() map[string]bool {
-	m := map[string]bool{"guest.toolsVersion": true, "snapshot": true, "vm": true}
+	m := map[string]bool{"guest.toolsVersion": true, "snapshot": true, "vm": true, "parent": true, "host": true, "summary.accessible": true, "guest.guestFamily": true, "guest.net": true}
 	for _, p := range hostConfigPaths {
 		m[p] = true
 	}
@@ -73,10 +78,17 @@ func hostConfigRecords(content types.ObjectContent, host hostmonitor.Record) []h
 	prefix := host.ID + ":"
 	var out []hostmonitor.Record
 
-	if dns, ok := props["config.network.dnsConfig"].(types.HostDnsConfig); ok {
+	if dns, ok := propValue[types.HostDnsConfig](props["config.network.dnsConfig"]); ok {
 		setAttr(host, "hostname", dns.HostName)
 		setAttr(host, "domain", dns.DomainName)
+		setAttr(host, "dns_servers", strings.Join(dns.Address, ","))
+		setAttr(host, "search_domains", strings.Join(dns.SearchDomain, ","))
 	}
+	if route, ok := propValue[types.HostIpRouteConfig](props["config.network.ipRouteConfig"]); ok {
+		setAttr(host, "gateway", route.DefaultGateway)
+	}
+	hostHealth(props, host)
+	hostSystemConfig(props, host)
 	if v, ok := props["config.network.pnic"].(types.ArrayOfPhysicalNic); ok {
 		for _, n := range v.PhysicalNic {
 			row := newRecord(prefix+"nic:"+n.Device, "physical_nic")
@@ -208,6 +220,113 @@ func hostConfigRecords(content types.ObjectContent, host hostmonitor.Record) []h
 	return out
 }
 
+// propValue reads a property the collector may hand back by value or by pointer.
+func propValue[T any](v any) (T, bool) {
+	switch x := v.(type) {
+	case T:
+		return x, true
+	case *T:
+		if x != nil {
+			return *x, true
+		}
+	}
+	var zero T
+	return zero, false
+}
+
+func elementKey(d types.BaseElementDescription) string {
+	if d == nil {
+		return ""
+	}
+	return d.GetElementDescription().Key
+}
+
+// hostHealth records the numeric sensors, the component status groups and the BIOS/system
+// identity on the host row; "health_collected" says any of them was readable.
+func hostHealth(props map[string]any, host hostmonitor.Record) {
+	if v, ok := propValue[types.ArrayOfHostNumericSensorInfo](props["runtime.healthSystemRuntime.systemHealthInfo.numericSensorInfo"]); ok {
+		host.Attributes["health_collected"] = true
+		sensors := make([]any, 0, len(v.HostNumericSensorInfo))
+		for _, s := range v.HostNumericSensorInfo {
+			kind := strings.ToLower(s.SensorType)
+			if kind == "" {
+				kind = "other"
+			}
+			sensors = append(sensors, map[string]any{"name": s.Name, "type": kind, "unit": s.BaseUnits, "health": elementKey(s.HealthState),
+				"reading": float64(s.CurrentReading) * math.Pow10(int(s.UnitModifier))})
+		}
+		host.Attributes["sensors"] = sensors
+	}
+	if v, ok := propValue[types.HostHardwareStatusInfo](props["runtime.healthSystemRuntime.hardwareStatusInfo"]); ok {
+		host.Attributes["health_collected"] = true
+		var components []any
+		add := func(group string, e types.HostHardwareElementInfo) {
+			components = append(components, map[string]any{"group": group, "name": e.Name, "status": elementKey(e.Status)})
+		}
+		for _, e := range v.MemoryStatusInfo {
+			add("memory", *e.GetHostHardwareElementInfo())
+		}
+		for _, e := range v.CpuStatusInfo {
+			add("cpu", *e.GetHostHardwareElementInfo())
+		}
+		for _, e := range v.StorageStatusInfo {
+			add("storage", e.HostHardwareElementInfo)
+		}
+		host.Attributes["components"] = components
+	}
+	if bios, ok := propValue[types.HostBIOSInfo](props["hardware.biosInfo"]); ok {
+		host.Attributes["health_collected"] = true
+		setAttr(host, "bios_version", bios.BiosVersion)
+		if bios.ReleaseDate != nil {
+			host.Attributes["bios_release_date"] = bios.ReleaseDate.UTC().Format(time.RFC3339)
+		}
+	}
+	if sys, ok := propValue[types.HostSystemInfo](props["hardware.systemInfo"]); ok {
+		host.Attributes["health_collected"] = true
+		setAttr(host, "system_vendor", sys.Vendor)
+		setAttr(host, "system_model", sys.Model)
+		setAttr(host, "system_serial", sys.SerialNumber)
+	}
+}
+
+// hostSystemConfig records time, NTP, service and firewall configuration on the host row.
+func hostSystemConfig(props map[string]any, host hostmonitor.Record) {
+	if tz, ok := props["config.dateTimeInfo.timeZone.name"].(string); ok {
+		setAttr(host, "timezone", tz)
+	}
+	if ntp, ok := propValue[types.HostNtpConfig](props["config.dateTimeInfo.ntpConfig"]); ok {
+		var servers []string
+		for _, s := range ntp.Server {
+			if s != "" {
+				servers = append(servers, s)
+			}
+		}
+		setAttr(host, "ntp_servers", strings.Join(servers, ","))
+		host.Attributes["ntp_configured"] = len(servers) > 0
+	}
+	if v, ok := propValue[types.ArrayOfHostService](props["config.service.service"]); ok {
+		list := slices.Clone(v.HostService)
+		sort.SliceStable(list, func(i, j int) bool {
+			if list[i].Running != list[j].Running {
+				return list[i].Running
+			}
+			return strings.ToLower(list[i].Label) < strings.ToLower(list[j].Label)
+		})
+		services := make([]any, 0, len(list))
+		for _, s := range list {
+			if s.Key == "ntpd" && s.Running {
+				host.Attributes["ntp_running"] = true
+			}
+			services = append(services, map[string]any{"key": s.Key, "label": s.Label, "policy": s.Policy, "required": s.Required, "running": s.Running})
+		}
+		host.Attributes["services"] = services
+	}
+	if fw, ok := propValue[types.HostFirewallDefaultPolicy](props["config.firewall.defaultPolicy"]); ok && (fw.IncomingBlocked != nil || fw.OutgoingBlocked != nil) {
+		host.Attributes["firewall_incoming_blocked"] = fw.IncomingBlocked != nil && *fw.IncomingBlocked
+		host.Attributes["firewall_outgoing_blocked"] = fw.OutgoingBlocked != nil && *fw.OutgoingBlocked
+	}
+}
+
 func transportAlias(name string) string {
 	core := strings.TrimSuffix(strings.TrimSuffix(strings.TrimPrefix(name, "Host"), "Transport"), "Target")
 	lower := strings.ToLower(core)
@@ -242,6 +361,7 @@ func snapshotRecords(content types.ObjectContent, vm hostmonitor.Record) ([]host
 				}
 			}
 			row.Attributes["snapshot_id"] = strconv.Itoa(int(n.Id))
+			setAttr(row, "snapshot_moref", n.Snapshot.Value)
 			row.Attributes["snapshot_name"] = n.Name
 			setAttr(row, "snapshot_description", n.Description)
 			setAttr(row, "snapshot_state", string(n.State))

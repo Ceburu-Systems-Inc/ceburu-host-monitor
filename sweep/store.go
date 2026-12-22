@@ -30,10 +30,16 @@ type Entry struct {
 	Authenticated bool      `json:"authenticated"`
 	Credential    string    `json:"credential,omitempty"`
 	Hostname      string    `json:"hostname,omitempty"`
-	IdentifyCode  string    `json:"identify_code,omitempty"` // why the last login attempt failed
+	IdentifyCode  string    `json:"identify_code,omitempty"` // why the last login attempt failed, or vcenter_managed: left to its vCenter, no login
 	IdentifiedAt  time.Time `json:"identified_at,omitzero"`
 	MachineID     string    `json:"machine_id,omitempty"` // host_id the login reported
 	SNMPVersion   string    `json:"snmp_version,omitempty"`
+
+	// VSphere is the last vSphere identity probe outcome (esxi, vcenter, endpoint, none, unreachable,
+	// inconclusive); the check time and failures in a row pace the next probe.
+	VSphere         string    `json:"vsphere,omitempty"`
+	VSphereChecked  time.Time `json:"vsphere_checked,omitzero"`
+	VSphereFailures int       `json:"vsphere_failures,omitempty"`
 
 	// Listed means the import file names this address. The hint fields are the file's words, kept apart
 	// from what discovery observed; Comment says where the two disagree.
@@ -42,6 +48,12 @@ type Entry struct {
 	ImportMAC     string `json:"import_mac,omitempty"`
 	ImportMachine string `json:"import_machine_id,omitempty"`
 	Comment       string `json:"comment,omitempty"`
+
+	// VM is set for an address that only a vCenter's VM list brought in (no range or import entry
+	// names it): the VM's instance UUID, its guest host name and its other guest addresses.
+	VM           string   `json:"vm,omitempty"`
+	VMHostname   string   `json:"vm_hostname,omitempty"`
+	SecondaryIPs []string `json:"secondary_ips,omitempty"`
 }
 
 // Store keeps the entries in memory and in one private JSON file.

@@ -47,10 +47,13 @@ func (r *Runner) poll(ctx context.Context, t *task) (err error) {
 	defer cancel()
 
 	result, err := r.collectors[t.group].Collect(child, Request{Target: t.target, Group: t.group, Cursor: append(json.RawMessage(nil), previous.Cursor...),
-		MaxRecords: r.config.Limits.MaxRecords, MaxOutputBytes: r.config.Limits.MaxOutputBytes})
+		MaxRecords: r.config.Limits.MaxRecords, MaxOutputBytes: r.config.Limits.MaxOutputBytes, Interval: time.Duration(t.schedule.Interval)})
 	switch {
 	case errors.Is(child.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded):
 		return failure("collection_timeout", cmpErr(err, child.Err()))
+	case errors.Is(err, ErrVCenterManaged) || errors.Is(err, ErrVCenterPending):
+		r.recordLeftToVCenter(t, start, err)
+		return nil
 	case err != nil:
 		return err // classified in recordFailure
 	}
@@ -87,6 +90,32 @@ func (r *Runner) poll(ctx context.Context, t *task) (err error) {
 		LastDurationMS: time.Since(start).Milliseconds(), LastRecords: len(records)}
 	r.mu.Unlock()
 	return nil
+}
+
+// ErrVCenterManaged ends the poll of an ESXi host a monitored vCenter lists: that vCenter collects
+// it, so the host is not signed in to. ErrVCenterPending ends it while a target that may be its
+// vCenter has not reported yet. Neither sends a batch or counts as a failure.
+var (
+	ErrVCenterManaged = errors.New("the ESXi host is collected through its vCenter")
+	ErrVCenterPending = errors.New("waiting for a vCenter's inventory")
+)
+
+// recordLeftToVCenter keeps the informational status of a poll that ErrVCenterManaged or
+// ErrVCenterPending ended, and logs it when it changes.
+func (r *Runner) recordLeftToVCenter(t *task, start time.Time, err error) {
+	code := "vcenter_managed"
+	if errors.Is(err, ErrVCenterPending) {
+		code = "vcenter_pending"
+	}
+	r.mu.Lock()
+	status := r.statuses[t.key]
+	changed := status.Code != code
+	r.statuses[t.key] = TaskStatus{TargetID: t.target.ID, Group: t.group, LastAttempt: start, LastSuccess: status.LastSuccess, NextPoll: status.NextPoll,
+		LastDurationMS: time.Since(start).Milliseconds(), Code: code, Message: FailureMessage(code)}
+	r.mu.Unlock()
+	if changed {
+		r.logger.Info("collection left to vCenter", "target_id", t.target.ID, "group", t.group, "code", code)
+	}
 }
 
 // pollIgnored reports an excluded target as "ignored". Nothing is collected and no credential is used.
@@ -135,6 +164,11 @@ func (r *Runner) recordFailure(ctx context.Context, t *task, err error, took tim
 	}
 	// The cause stays in the local log only; telemetry carries just the code.
 	r.logger.Warn("host collection failed", "target_id", t.target.ID, "group", t.group, "code", status.Code, "failures", status.ConsecutiveFailures, "cause", cause)
+	// A target that exists only because a vCenter reported the VM ships nothing until its guest is
+	// collected, so an unreachable guest stays VMware-only rather than a failed device.
+	if t.target.Labels[OriginLabel] == OriginVCenterVM {
+		return
+	}
 	b := r.batch(t, time.Now())
 	b.Health = Health{Status: "failed", Code: status.Code, Message: status.Message, ConsecutiveFailures: status.ConsecutiveFailures, DurationMS: took.Milliseconds()}
 	child, cancel := context.WithTimeout(ctx, time.Second)
@@ -146,7 +180,7 @@ func (r *Runner) batch(t *task, at time.Time) Batch {
 	var id [16]byte
 	_, _ = rand.Read(id[:])
 	return Batch{SchemaVersion: SchemaVersion, ID: hex.EncodeToString(id[:]), ObservedAt: at.UTC(), CollectorID: r.config.CollectorID, Group: t.group,
-		Target: TargetIdentity{ID: t.target.ID, Class: t.target.Class, Address: t.target.Address, OS: t.target.OS, Transport: t.target.Transport, Labels: t.target.Labels}}
+		Target: TargetIdentity{ID: t.target.ID, Class: t.target.Class, Address: t.target.Address, OS: t.target.OS, Transport: t.target.Transport, Labels: t.target.Labels, Resource: t.target.Resource}}
 }
 
 // writeBatch keeps a panicking sink from taking a worker down.
@@ -191,6 +225,8 @@ var failureMessages = map[string]string{
 	"credential_check_failed": "Credential validation failed; check the configured credential reference and account.",
 	"credentials_unavailable": "Credential validation failed; check the configured credential reference and account.",
 	"user_excluded":           "The device is excluded from monitoring (exclude_devices).",
+	"vcenter_managed":         "A monitored vCenter manages this ESXi host; it is collected through that vCenter.",
+	"vcenter_pending":         "Waiting for a monitored vCenter's inventory before signing in to this ESXi host.",
 	"winrm_untrusted_host":    "WinRM over HTTP needs this address in the probe's TrustedHosts list (or use HTTPS).",
 	"unreachable":             "The device or monitoring service could not be reached.",
 	"dns_failed":              "The device hostname could not be resolved.",

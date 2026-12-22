@@ -29,7 +29,7 @@ type TaskStatus struct {
 	LastRecords         int       `json:"last_records"` // rows sent by the last successful poll
 	ConsecutiveFailures int       `json:"consecutive_failures"`
 	Excluded            bool      `json:"excluded,omitempty"` // kept out of monitoring by exclude_devices; polls only report "ignored"
-	Code                string    `json:"code,omitempty"`     // why the last poll failed
+	Code                string    `json:"code,omitempty"`     // why the last poll failed or collected nothing
 	Message             string    `json:"message,omitempty"`
 }
 
@@ -85,17 +85,19 @@ func WithLogger(l *slog.Logger) Option {
 	}
 }
 
-// New validates the config, builds the tasks and loads saved state. Nothing runs until Run.
+// New validates the config, builds the tasks and loads saved state. Nothing runs until Run. On a
+// vCenter Server appliance it monitors the appliance as WithLocalVCenter describes.
 func New(c Config, collectors map[Group]Collector, sink Sink, options ...Option) (*Runner, error) {
+	c, err := deepCopy(c) // the caller may keep editing its Config
+	if err != nil {
+		return nil, err
+	}
+	c = c.WithLocalVCenter()
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
 	if sink == nil {
 		return nil, errors.New("sink required")
-	}
-	c, err := deepCopy(c) // the caller may keep editing its Config
-	if err != nil {
-		return nil, err
 	}
 	r := &Runner{config: c, collectors: map[Group]Collector{}, sink: sink, logger: slog.Default(), byKey: map[string]*task{},
 		states: map[string]taskState{}, statuses: map[string]TaskStatus{}, triggers: make(chan string, 1024)}

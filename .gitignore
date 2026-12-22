@@ -7,3 +7,4 @@
 device-identity.json*
 host-state.json
 .host-state-*
+/dist/

@@ -1,6 +1,7 @@
 package hostmonitor
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,11 +10,14 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/asset"
 )
 
 type captureSink struct {
@@ -169,6 +173,19 @@ func TestFailuresPanicTimeoutAndBadRecordsStayIsolated(t *testing.T) {
 	}
 }
 
+func TestUncollectedVCenterGuestShipsNoFailedBatch(t *testing.T) {
+	c := testConfig()
+	c.Targets[0].ID, c.Targets[0].Labels = VCenterVMIDPrefix+"abc", map[string]string{OriginLabel: OriginVCenterVM}
+	out := &captureSink{}
+	r := newTestRunner(t, c, CollectorFunc(func(context.Context, Request) (Result, error) { return Result{}, errors.New("unreachable") }), out)
+	if err := r.RunOnce(context.Background()); err == nil {
+		t.Fatal("failure hidden")
+	}
+	if len(out.batches) != 0 {
+		t.Fatalf("a vCenter guest that was never collected shipped %+v", out.batches)
+	}
+}
+
 func TestRunStopsAndRejectsConcurrentRun(t *testing.T) {
 	c := testConfig()
 	started := make(chan struct{})
@@ -309,5 +326,166 @@ func TestHeapAdmissionLimitStopsNewCollection(t *testing.T) {
 	r := newTestRunner(t, c, CollectorFunc(func(context.Context, Request) (Result, error) { calls.Add(1); return Result{}, nil }), &captureSink{})
 	if r.RunOnce(context.Background()) == nil || calls.Load() != 0 || r.Status()[0].Code != "memory_pressure" {
 		t.Fatal("heap admission guard failed")
+	}
+}
+
+func vsphereConfig(targets ...Target) Config {
+	c := DefaultConfig()
+	c.CollectorID = "test"
+	c.Credentials.VSphere = []string{"V"}
+	for _, t := range targets {
+		t.OS, t.Transport, t.Groups = "esxi", "vsphere", []Group{Hypervisor}
+		c.Targets = append(c.Targets, t)
+	}
+	return c
+}
+
+func TestVCenterManagedPollShipsNothingAndIsNoFailure(t *testing.T) {
+	c := vsphereConfig(Target{ID: "esx", Address: "10.0.0.4"})
+	out := &captureSink{}
+	answer := ErrVCenterManaged
+	r, err := New(c, map[Group]Collector{Hypervisor: CollectorFunc(func(context.Context, Request) (Result, error) { return Result{}, answer })}, out,
+		WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, code := range []string{"vcenter_managed", "vcenter_pending"} {
+		if code == "vcenter_pending" {
+			answer = fmt.Errorf("admit: %w", ErrVCenterPending)
+		}
+		if err := r.RunOnce(context.Background()); err != nil {
+			t.Fatalf("%s counted as a failure: %v", code, err)
+		}
+		status := r.Status()[0]
+		if len(out.batches) != 0 || status.Code != code || status.ConsecutiveFailures != 0 || r.Summary().Failing != 0 || status.Message == "" {
+			t.Fatalf("%s: batches %d, status %+v", code, len(out.batches), status)
+		}
+	}
+}
+
+func TestVSphereOwnershipPersistsForMonitoredTargetsOnly(t *testing.T) {
+	save, restore := SaveVSphereOwnership, RestoreVSphereOwnership
+	t.Cleanup(func() { SaveVSphereOwnership, RestoreVSphereOwnership = save, restore })
+	owned := json.RawMessage(`{"hosts":{"vc":["10.0.0.4"]}}`)
+	var gotSaved json.RawMessage
+	var gotTargets []string
+	SaveVSphereOwnership = func() json.RawMessage { return owned }
+	RestoreVSphereOwnership = func(saved json.RawMessage, targets []string) { gotSaved, gotTargets = saved, targets }
+	never := CollectorFunc(func(context.Context, Request) (Result, error) { return Result{}, nil })
+	start := func(c Config) *Runner {
+		t.Helper()
+		r, err := New(c, map[Group]Collector{Hypervisor: never}, &captureSink{}, WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	c := vsphereConfig(Target{ID: "vc", Address: "10.0.0.3"}, Target{ID: "esx", Address: "10.0.0.4"}, Target{ID: "old", Address: "10.0.0.9"})
+	c.ExcludeDevices = []string{"10.0.0.9"}
+	c.StatePath = filepath.Join(t.TempDir(), "state.json")
+	r := start(c)
+	if gotSaved != nil || strings.Join(gotTargets, ",") != "vc,esx" {
+		t.Fatalf("first start: %s %v", gotSaved, gotTargets)
+	}
+	if err := r.saveState(); err != nil {
+		t.Fatal(err)
+	}
+	start(c)
+	if string(gotSaved) != string(owned) || strings.Join(gotTargets, ",") != "vc,esx" {
+		t.Fatalf("restart: %s %v", gotSaved, gotTargets)
+	}
+	// The committed state format still loads it: ownership rides in a States entry no task has.
+	data, err := os.ReadFile(c.StatePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var committed struct {
+		Version     int                  `json:"version"`
+		States      map[string]taskState `json:"states"`
+		Credentials map[string]string    `json:"credentials,omitempty"`
+	}
+	d := json.NewDecoder(bytes.NewReader(data))
+	d.DisallowUnknownFields()
+	if err := d.Decode(&committed); err != nil || string(committed.States[vsphereStateKey].Cursor) != string(owned) {
+		t.Fatalf("state file %s: %v", data, err)
+	}
+	gotSaved = nil
+	if err := os.WriteFile(c.StatePath, []byte(`{"version":1,"states":{},"vsphere":`+string(owned)+`}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	start(c)
+	if string(gotSaved) != string(owned) {
+		t.Fatalf("top-level ownership not restored: %s", gotSaved)
+	}
+	c.Targets = c.Targets[1:] // the vCenter removed from monitoring
+	start(c)
+	if strings.Join(gotTargets, ",") != "esx" {
+		t.Fatalf("after removal: %v", gotTargets)
+	}
+}
+
+func fakeLocalVCenter(t *testing.T, local LocalAppliance, ok bool) {
+	t.Helper()
+	saved := DetectLocalVCenter
+	DetectLocalVCenter = func() (LocalAppliance, bool) { return local, ok }
+	t.Cleanup(func() { DetectLocalVCenter = saved })
+}
+
+func TestLocalVCenterApplianceMonitorsItself(t *testing.T) {
+	appliance := LocalAppliance{Endpoint: "vcsa.lab", Names: []string{"10.0.0.8", "localhost", "vcsa.lab"}}
+	fakeLocalVCenter(t, appliance, true)
+	c := DefaultConfig()
+	c.CollectorID = "test"
+	c.Credentials.Linux = []string{"ROOT"}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("a config without targets is refused on an appliance: %v", err)
+	}
+	out := &captureSink{}
+	collectors := map[Group]Collector{}
+	for _, g := range Groups {
+		collectors[g] = CollectorFunc(func(_ context.Context, req Request) (Result, error) {
+			if req.Group == Hypervisor && req.Target.Transport == "vsphere" {
+				return Result{}, &CollectionError{Code: "credentials_unavailable", Message: "no vSphere login"}
+			}
+			return Result{Records: []Record{{ID: "host", Metrics: map[string]Metric{"uptime": {Value: 1, Unit: "s", Type: "gauge"}}}}}, nil
+		})
+	}
+	r, err := New(c, collectors, out, WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	groups := map[string][]Group{}
+	for _, task := range r.tasks {
+		groups[task.target.ID] = append(groups[task.target.ID], task.group)
+		switch task.target.ID {
+		case "vcsa.lab":
+			if !task.target.IsLocalVCenter() || task.target.Transport != "vsphere" || task.target.Class != asset.VirtualizationManager ||
+				len(task.target.CredentialRefs) != 0 || len(task.target.ApplianceCredentialRefs) != 0 {
+				t.Fatalf("vCenter target %+v", task.target)
+			}
+		case "local":
+			if task.target.Resource != "vcsa.lab" || task.target.Transport != "local" || task.target.OS != "linux" || task.target.Address != "vcsa.lab" ||
+				task.target.Options.Hypervisor != HypervisorVCenterAppliance {
+				t.Fatalf("appliance OS target %+v", task.target)
+			}
+		default:
+			t.Fatalf("unexpected target %+v", task.target)
+		}
+	}
+	if !slices.Equal(groups["vcsa.lab"], []Group{Hypervisor}) || !slices.Equal(groups["local"], []Group{System, Storage, Network, Processes, Services, Hypervisor}) {
+		t.Fatalf("tasks %v", groups)
+	}
+	_ = r.RunOnce(context.Background())
+	shipped := map[string]Batch{}
+	for _, b := range out.batches {
+		shipped[b.Target.ID+"/"+string(b.Group)] = b
+	}
+	for _, key := range []string{"local/system", "local/hypervisor"} {
+		if b := shipped[key]; b.Health.Status != "ok" || b.Target.Resource != "vcsa.lab" {
+			t.Fatalf("%s is not monitored while the vCenter API fails: %+v", key, b)
+		}
+	}
+	if b := shipped["vcsa.lab/hypervisor"]; b.Health.Code != "credentials_unavailable" || b.Target.Resource != "vcsa.lab" {
+		t.Fatalf("vCenter batch %+v", b)
 	}
 }

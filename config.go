@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"net"
 	"net/url"
 	"slices"
 	"strings"
@@ -83,6 +85,7 @@ type Config struct {
 	CollectorID       string          `json:"collector_id"`
 	Credentials       CredentialPools `json:"credentials"`
 	WinRM             WinRMConfig     `json:"winrm"`
+	VSphere           VSphereConfig   `json:"vsphere"`
 	Targets           []Target        `json:"targets"`
 	Schedules         Schedules       `json:"schedules"`
 	Limits            Limits          `json:"limits"`
@@ -118,6 +121,10 @@ type Discovery struct {
 	StatePath   string `json:"state_path,omitempty"`
 	// Groups limits what is collected from discovered devices; empty means the defaults for their OS.
 	Groups []Group `json:"groups,omitempty"`
+
+	// VCenterGuests also checks the guest addresses of the running Windows and Linux VMs a monitored
+	// vCenter reports, so they are logged in to and monitored like any discovered device.
+	VCenterGuests bool `json:"vcenter_guests,omitempty"`
 }
 
 func defaultDiscovery() Discovery {
@@ -129,8 +136,8 @@ func (d Discovery) validate() error {
 	if !d.Enabled {
 		return nil
 	}
-	if (len(d.Ranges) == 0 && d.ImportFile == "") || len(d.Ranges) > 256 || len(d.Ports) == 0 || len(d.Ports) > 64 {
-		return errors.New("discovery needs ranges or import_file (at most 256 ranges) and 1-64 ports")
+	if (len(d.Ranges) == 0 && d.ImportFile == "" && !d.VCenterGuests) || len(d.Ranges) > 256 || len(d.Ports) == 0 || len(d.Ports) > 64 {
+		return errors.New("discovery needs ranges, import_file or vcenter_guests (at most 256 ranges) and 1-64 ports")
 	}
 	if d.Interval <= 0 || d.StatusInterval <= 0 || d.ProbeTimeout <= 0 || time.Duration(d.ProbeTimeout) > 30*time.Second || d.DownAfter < 1 || d.DownAfter > 100 || d.Workers < 1 || d.Workers > 1024 || d.MaxHosts < 1 || d.MaxHosts > 262144 {
 		return errors.New("invalid discovery intervals, timeout, down_after, workers or max_hosts")
@@ -162,7 +169,7 @@ func DefaultConfig() Config {
 		}
 		schedules[g] = Schedule{Interval: Duration(interval), Timeout: Duration(20 * time.Second), ChangesOnly: changes}
 	}
-	return Config{WinRM: WinRMConfig{UseSSL: true, CertificateValidation: "full"}, Discovery: defaultDiscovery(), Output: DefaultOutputConfig(), Schedules: schedules, StateSaveInterval: Duration(time.Minute), Limits: Limits{Workers: 16, ProtocolWorkers: map[string]int{"local": 2, "ssh": 8, "winrm": 8, "wmi": 4, "snmp": 8}, MaxTargets: 10000, MaxTasks: 150000, MaxRecords: 4096, MaxOutputBytes: 2 << 20, MaxBatchBytes: 4 << 20, MaxStateEntries: 500000, MaxStateBytes: 128 << 20, MaxHeapBytes: 256 << 20, ShutdownTimeout: Duration(30 * time.Second)}}
+	return Config{WinRM: WinRMConfig{UseSSL: true, CertificateValidation: "full"}, VSphere: VSphereConfig{CertificateValidation: "full"}, Discovery: defaultDiscovery(), Output: DefaultOutputConfig(), Schedules: schedules, StateSaveInterval: Duration(time.Minute), Limits: Limits{Workers: 16, ProtocolWorkers: map[string]int{"local": 2, "ssh": 8, "winrm": 8, "wmi": 4, "snmp": 8}, MaxTargets: 10000, MaxTasks: 150000, MaxRecords: 4096, MaxOutputBytes: 2 << 20, MaxBatchBytes: 4 << 20, MaxStateEntries: 500000, MaxStateBytes: 128 << 20, MaxHeapBytes: 256 << 20, ShutdownTimeout: Duration(30 * time.Second)}}
 }
 
 // LoadConfig reads YAML (or JSON) over the defaults, fills the output block's defaults and validates
@@ -205,10 +212,13 @@ func (c Config) Validate() error {
 	if err := c.WinRM.validate(); err != nil {
 		return err
 	}
+	if err := c.VSphere.validate(); err != nil {
+		return err
+	}
 	if err := ValidateExcludeDevices(c.ExcludeDevices); err != nil {
 		return err
 	}
-	if (len(c.Targets) == 0 && !c.Discovery.Enabled) || len(c.Targets) > l.MaxTargets {
+	if (len(c.Targets) == 0 && !c.Discovery.Enabled && !onLocalVCenter()) || len(c.Targets) > l.MaxTargets {
 		return errors.New("targets empty or exceed max_targets")
 	}
 	known := map[Group]bool{}
@@ -251,7 +261,7 @@ func (c Config) Validate() error {
 			if strings.TrimSpace(t.Address) == "" {
 				return fmt.Errorf("remote target %q needs an address", t.ID)
 			}
-			if len(c.Credentials.For(t.Transport)) == 0 {
+			if len(c.Credentials.For(t.Transport)) == 0 && !t.IsLocalVCenter() {
 				return fmt.Errorf("target %q uses %s, so credentials.%s needs at least one name", t.ID, t.Transport, CredentialKind(t.Transport))
 			}
 		}
@@ -542,12 +552,131 @@ func (p CredentialPools) validate() error {
 	return nil
 }
 
+// LocalAppliance is the vCenter Server appliance the agent runs on.
+type LocalAppliance struct {
+	// Endpoint is the name the appliance's certificate is issued to: the address of its vCenter.
+	Endpoint string
+	// Names are the appliance's certificate names, host name and interface addresses, lowercased.
+	Names []string
+	// Provisional means the certificate could not be read yet (the appliance is still starting):
+	// Endpoint is its host name or address until it can.
+	Provisional bool
+}
+
+// HypervisorVCenterAppliance is the hypervisor option of the local target on a vCenter Server
+// appliance: its hypervisor group reads the appliance's vMon services on the appliance itself.
+const HypervisorVCenterAppliance = "vcenter_appliance"
+
+// DetectLocalVCenter reports the vCenter Server appliance the agent runs on. The hypervisor package
+// sets it; without that package nothing is detected.
+var DetectLocalVCenter = func() (LocalAppliance, bool) { return LocalAppliance{}, false }
+
+func onLocalVCenter() bool {
+	_, ok := DetectLocalVCenter()
+	return ok
+}
+
+// WithLocalVCenter returns c ready for the vCenter Server appliance the agent runs on, and c as it is
+// anywhere else. Two targets monitor the appliance and report one resource, the vCenter's: a vsphere
+// target for its vCenter (the first one configured or discovered at one of the appliance's names,
+// else one added at its certificate name) and a local target for its operating system and vMon
+// services (the first one configured, else one added). An excluded vCenter is left as it is.
+func (c Config) WithLocalVCenter() Config {
+	local, ok := DetectLocalVCenter()
+	if !ok || local.Endpoint == "" {
+		return c
+	}
+	targets := slices.Clone(c.Targets)
+	center, host := -1, -1
+	for i, t := range targets {
+		if t.Transport == "vsphere" && center < 0 && slices.Contains(local.Names, strings.ToLower(AddressHost(t.Address))) {
+			center = i
+		} else if t.Transport == "local" && host < 0 {
+			host = i
+		}
+	}
+	if center < 0 {
+		targets = append(targets, Target{ID: local.Endpoint, OS: "esxi", Transport: "vsphere", Address: local.Endpoint})
+		center = len(targets) - 1
+	}
+	if c.Excluded(targets[center]) {
+		return c
+	}
+	if host < 0 {
+		id := "local"
+		if slices.ContainsFunc(targets, func(t Target) bool { return t.ID == id }) {
+			id = targets[center].ID + "/local"
+		}
+		targets = append(targets, Target{ID: id, OS: "linux", Transport: "local"})
+		host = len(targets) - 1
+	}
+	vc, sys := &targets[center], &targets[host]
+	labels := maps.Clone(sys.Labels)
+	if labels == nil && len(vc.Labels) > 0 {
+		labels = map[string]string{}
+	}
+	maps.Copy(labels, vc.Labels)
+	vc.Class, vc.Resource, vc.Labels = asset.VirtualizationManager, vc.ID, labels
+	sys.Class, sys.Resource, sys.Labels = asset.VirtualizationManager, vc.ID, maps.Clone(labels)
+	sys.Options.Hypervisor = HypervisorVCenterAppliance
+	if len(sys.Groups) > 0 && !slices.Contains(sys.Groups, Hypervisor) {
+		sys.Groups = append(slices.Clone(sys.Groups), Hypervisor)
+	}
+	if sys.Address == "" {
+		sys.Address = AddressHost(vc.Address)
+	}
+	c.Targets = targets
+	return c
+}
+
+// AddressHost reduces an address (host, host:port or URL) to its host.
+func AddressHost(address string) string {
+	if _, rest, ok := strings.Cut(address, "://"); ok {
+		address = rest
+	}
+	address, _, _ = strings.Cut(address, "/")
+	if host, _, err := net.SplitHostPort(address); err == nil {
+		return host
+	}
+	return address
+}
+
+// UsableHostname reports whether name can stand for a host: not empty, an IP address or localhost.
+func UsableHostname(name string) bool {
+	lower := strings.ToLower(name)
+	return lower != "" && lower != "localhost" && !strings.HasPrefix(lower, "localhost.") && net.ParseIP(name) == nil
+}
+
+// PossibleVCenters are the IDs of the monitored vsphere targets that may be vCenters: every one not
+// excluded and not marked class hypervisor (ESXi).
+func (c Config) PossibleVCenters() []string {
+	var ids []string
+	for _, t := range c.Targets {
+		if t.Transport == "vsphere" && t.Class != asset.Hypervisor && !c.Excluded(t) {
+			ids = append(ids, t.ID)
+		}
+	}
+	return ids
+}
+
 // Bind returns the target with the logins its transport (and its LDAP check) use, taken from
 // Credentials. Call it on every target before collecting: targets from a file or discovery carry none.
 func (c Config) Bind(t Target) Target {
 	t.CredentialRefs = slices.Clone(c.Credentials.For(t.Transport))
 	if t.Transport == "winrm" {
 		t.WinRM = c.WinRM.Settings()
+	}
+	if t.Transport == "vsphere" {
+		t.VSphereSkipVerify = c.VSphere.SkipVerify()
+		t.ExcludeDevices = slices.Clone(c.ExcludeDevices)
+		if !t.IsLocalVCenter() {
+			t.ApplianceCredentialRefs = slices.Clone(c.Credentials.Linux)
+		}
+		for _, id := range c.PossibleVCenters() {
+			if id != t.ID {
+				t.VSpherePeers = append(t.VSpherePeers, id)
+			}
+		}
 	}
 	if t.Options.LDAP != nil {
 		ldap := *t.Options.LDAP
@@ -580,6 +709,25 @@ func (w WinRMConfig) validate() error {
 func (w WinRMConfig) Settings() WinRMSettings {
 	return WinRMSettings{HTTP: !w.UseSSL, SkipVerify: w.UseSSL && w.CertificateValidation == "none"}
 }
+
+// VSphereConfig is the one place the vSphere API connection is set, for every vsphere target and for
+// discovery.
+type VSphereConfig struct {
+	// CertificateValidation: full (default) verifies the ESXi or vCenter certificate against the system
+	// roots plus the login's _TLS_CA_FILE, name included; none accepts any certificate, so use it only
+	// on a trusted lab network.
+	CertificateValidation string `json:"certificate_validation"`
+}
+
+func (v VSphereConfig) validate() error {
+	if v.CertificateValidation != "" && v.CertificateValidation != "full" && v.CertificateValidation != "none" {
+		return errors.New("vsphere certificate_validation must be full or none")
+	}
+	return nil
+}
+
+// SkipVerify reports whether certificates go unchecked (certificate_validation: none).
+func (v VSphereConfig) SkipVerify() bool { return v.CertificateValidation == "none" }
 
 // Port is the default WinRM port for this configuration.
 func (w WinRMConfig) Port() int {

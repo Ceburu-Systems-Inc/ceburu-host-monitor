@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 )
 
@@ -27,11 +29,26 @@ var (
 	RestoreCredentialNames = func(map[string]string) {}
 )
 
+// SaveVSphereOwnership and RestoreVSphereOwnership are filled in by the hypervisor package the same
+// way: which vCenter target owns which ESXi hosts. Restore gets the runner's vSphere target IDs,
+// so ownership by a vCenter no longer monitored is dropped.
+var (
+	SaveVSphereOwnership    = func() json.RawMessage { return nil }
+	RestoreVSphereOwnership = func(json.RawMessage, []string) {}
+)
+
+// vsphereStateKey is the States entry whose cursor holds the vSphere ownership. Task keys are hex
+// digests, so it never names a task, and a build that predates it skips it as a task no longer run.
+const vsphereStateKey = "vsphere"
+
 type stateFile struct {
 	Version int                  `json:"version"`
 	States  map[string]taskState `json:"states"`
 	// Credentials holds, per target, the name of the credential that last worked (never a secret).
 	Credentials map[string]string `json:"credentials,omitempty"`
+	// VSphere is the vSphere ownership as earlier builds of this branch saved it; it is read, never
+	// written (see vsphereStateKey).
+	VSphere json.RawMessage `json:"vsphere,omitempty"`
 }
 
 func stateSize(s taskState) (int, int64) {
@@ -115,7 +132,17 @@ func prepareState(previous taskState, res Result, changesOnly bool, limit int) (
 	return next, records, changes, nil
 }
 
-func (r *Runner) loadState() error {
+func (r *Runner) loadState() (err error) {
+	var saved stateFile
+	defer func() {
+		if err == nil {
+			ownership := saved.VSphere
+			if s, ok := saved.States[vsphereStateKey]; ok {
+				ownership = s.Cursor
+			}
+			RestoreVSphereOwnership(ownership, r.vsphereTargets())
+		}
+	}()
 	if r.config.StatePath == "" {
 		return nil
 	}
@@ -134,7 +161,6 @@ func (r *Runner) loadState() error {
 	if !info.Mode().IsRegular() || info.Size() > r.config.Limits.MaxStateBytes {
 		return errors.New("state file is not regular or exceeds byte limit")
 	}
-	var saved stateFile
 	d := json.NewDecoder(io.LimitReader(f, r.config.Limits.MaxStateBytes+1))
 	d.DisallowUnknownFields()
 	if e = d.Decode(&saved); e != nil {
@@ -169,6 +195,17 @@ func (r *Runner) loadState() error {
 	return nil
 }
 
+// vsphereTargets are the IDs of the vSphere targets this runner monitors; excluded ones are not.
+func (r *Runner) vsphereTargets() []string {
+	var ids []string
+	for _, t := range r.tasks {
+		if t.target.Transport == "vsphere" && !t.ignored && !slices.Contains(ids, t.target.ID) {
+			ids = append(ids, t.target.ID)
+		}
+	}
+	return ids
+}
+
 // saveState serializes under the state lock; writes use a temp file in the same
 // directory so replacing a snapshot never exposes partially written JSON.
 func (r *Runner) saveState() error {
@@ -178,7 +215,12 @@ func (r *Runner) saveState() error {
 	r.saveMu.Lock()
 	defer r.saveMu.Unlock()
 	r.mu.Lock()
-	data, e := json.Marshal(stateFile{Version: 1, States: r.states, Credentials: SaveCredentialNames()})
+	states := r.states
+	if ownership := SaveVSphereOwnership(); len(ownership) > 0 {
+		states = maps.Clone(r.states)
+		states[vsphereStateKey] = taskState{Cursor: ownership}
+	}
+	data, e := json.Marshal(stateFile{Version: 1, States: states, Credentials: SaveCredentialNames()})
 	r.mu.Unlock()
 	if e != nil {
 		return e

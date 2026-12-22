@@ -20,6 +20,8 @@ const (
 	IoT              Class = "iot"
 	Hypervisor       Class = "hypervisor"
 	VirtualMachine   Class = "virtual_machine"
+	// VirtualizationManager is a vCenter Server.
+	VirtualizationManager Class = "virtualization_manager"
 )
 
 type Evidence struct {
@@ -62,6 +64,8 @@ func Normalize(value string) Class {
 		return Hypervisor
 	case key == "virtualmachine" || key == "vm":
 		return VirtualMachine
+	case key == "virtualizationmanager" || key == "vcenter":
+		return VirtualizationManager
 	case strings.Contains(key, "firewall"):
 		return Firewall
 	case strings.Contains(key, "wireless") || key == "accesspoint" || key == "wifiap":

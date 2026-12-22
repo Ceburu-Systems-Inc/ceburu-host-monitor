@@ -1,6 +1,7 @@
 package delivery
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -37,8 +38,10 @@ func (r rateSet) get(id, name string) (float64, bool) {
 	return v, ok
 }
 
-// hostFacts are the system-group readings other groups' batches need: process and service
-// percentages divide by cores and total memory, and every batch's resource carries the host identity.
+// hostFacts are the system-group (or vCenter) readings other groups' batches need: process and
+// service percentages divide by cores and total memory, and every batch's resource carries the host
+// identity. vmon is the last complete vMon reading of the vCenter appliance the agent runs on, which
+// its services group counts in the totals.
 type hostFacts struct {
 	res      map[string]string
 	cores    float64
@@ -46,6 +49,8 @@ type hostFacts struct {
 	mac      string
 	iis      iisFacts
 	failure  string
+	vcenter  bool
+	vmon     []vmonService
 }
 
 var legacyState = struct {
@@ -53,6 +58,10 @@ var legacyState = struct {
 	samples map[string]*rateSample
 	facts   map[string]hostFacts
 }{samples: map[string]*rateSample{}, facts: map[string]hostFacts{}}
+
+// factsKey is the target whose resource a batch reports under: its own, or on a vCenter appliance
+// the vCenter target's.
+func factsKey(b hm.Batch) string { return cmp.Or(b.Target.Resource, b.Target.ID) }
 
 func getFacts(target string) hostFacts {
 	legacyState.Lock()
@@ -141,7 +150,7 @@ func legacyMapped(b hm.Batch) bool {
 	case hm.System, hm.Storage, hm.Network, hm.Processes, hm.Services, hm.Ping, hm.IIS:
 		return true
 	}
-	return isVSphere(b)
+	return isVSphere(b) || b.Group == hm.Hypervisor && onVCenterAppliance(b)
 }
 
 type mapper struct {
@@ -153,10 +162,10 @@ type mapper struct {
 	facts hostFacts
 }
 
-// legacyMetrics returns the translated points of a system, storage, network, processes, services,
-// ping or vSphere hypervisor batch. Every such batch but ping carries the agentless.collection.success heartbeat; only a failed
-// system collection reports 0 and marks the host failed, so one failing group does not. A ping batch has
-// none because it succeeds exactly when the host is down, which would contradict the system heartbeat.
+// legacyMetrics returns the translated points of a batch legacyMapped accepts. Every such batch but
+// ping carries the agentless.collection.success heartbeat; only a failed primary collection reports 0
+// and marks the host failed, so one failing group does not. A ping batch has none because it succeeds
+// exactly when the host is down, which would contradict the system heartbeat.
 func legacyMetrics(b hm.Batch, recs []hm.Record, at uint64) []*metrics.Metric {
 	m := &mapper{b: b, at: at, recs: recs}
 	if b.Health.Status == "ignored" {
@@ -168,13 +177,16 @@ func legacyMetrics(b hm.Batch, recs []hm.Record, at uint64) []*metrics.Metric {
 		if primaryGroup(b) {
 			m.gauge("agentless.collection.success", "1", 0)
 		}
+		if b.Group == hm.Hypervisor && !isVSphere(b) { // vMon unreadable: its services' states are unknown
+			setFacts(factsKey(b), func(f *hostFacts) { f.vmon = nil })
+		}
 		return m.out
 	}
 	if b.Group != hm.Ping {
 		m.gauge("agentless.collection.success", "1", 1)
 	}
 	m.rates = takeRates(b, recs)
-	m.facts = getFacts(b.Target.ID)
+	m.facts = getFacts(factsKey(b))
 	switch b.Group {
 	case hm.System:
 		m.system()
@@ -191,7 +203,12 @@ func legacyMetrics(b hm.Batch, recs []hm.Record, at uint64) []*metrics.Metric {
 	case hm.IIS:
 		m.iis()
 	case hm.Hypervisor:
-		m.hypervisor()
+		if isVSphere(b) {
+			m.hypervisor()
+		} else { // the vMon services of the vCenter appliance the agent runs on
+			m.applianceServices(m.recs, false)
+			m.rememberVMon()
+		}
 	}
 	return m.out
 }
@@ -199,14 +216,22 @@ func legacyMetrics(b hm.Batch, recs []hm.Record, at uint64) []*metrics.Metric {
 // gauge appends one single-point metric (as the generic path does, so request chunking still
 // bounds points); labels are key/value pairs and empty values are dropped.
 func (m *mapper) gauge(name, unit string, v float64, labels ...string) {
-	if math.IsNaN(v) || math.IsInf(v, 0) {
-		return
-	}
+	m.point(name, unit, v, textAttributes(labels...))
+}
+
+func textAttributes(labels ...string) []*common.KeyValue {
 	var attrs []*common.KeyValue
 	for i := 0; i+1 < len(labels); i += 2 {
 		if labels[i+1] != "" {
 			attrs = append(attrs, textAttribute(labels[i], labels[i+1]))
 		}
+	}
+	return attrs
+}
+
+func (m *mapper) point(name, unit string, v float64, attrs []*common.KeyValue) {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return
 	}
 	point := &metrics.NumberDataPoint{TimeUnixNano: m.at, Attributes: attrs, Value: &metrics.NumberDataPoint_AsDouble{AsDouble: v}}
 	m.out = append(m.out, &metrics.Metric{Name: name, Unit: unit, Data: &metrics.Metric_Gauge{Gauge: &metrics.Gauge{DataPoints: []*metrics.NumberDataPoint{point}}}})
@@ -346,8 +371,19 @@ func (m *mapper) hostRecord(r hm.Record) {
 		res["os.name"], res["os.version"] = attrString(r, "platform"), attrString(r, "platform_version")
 	}
 	res["agentless.platform.type"] = platformType(res["device.manufacturer"], res["device.model.name"], attrString(r, "virtualization"))
-	setFacts(m.b.Target.ID, func(f *hostFacts) { f.res, f.cores, f.memTotal = res, cores, total })
-	m.facts = getFacts(m.b.Target.ID)
+	setFacts(factsKey(m.b), func(f *hostFacts) {
+		if onVCenterAppliance(m.b) {
+			if f.res["agentless.vcenter.instance_uuid"] != "" {
+				for _, key := range vcenterIdentity {
+					res[key] = f.res[key]
+				}
+			} else {
+				res["host.name"] = vcenterName(m.b, res["host.name"])
+			}
+		}
+		f.res, f.cores, f.memTotal = res, cores, total
+	})
+	m.facts = getFacts(factsKey(m.b))
 }
 
 // usage emits used/total/free in the state-labelled shape of system.memory.usage and system.paging.usage.
@@ -480,6 +516,9 @@ func (m *mapper) disk(r hm.Record) {
 func (m *mapper) network() {
 	var recvKib, sentKib, recvErr, sentErr float64
 	var haveRates bool
+	// On the vCenter appliance an interface's errors include its discarded packets, as the vCenter's
+	// SSH reading counts them.
+	withDrops := onVCenterAppliance(m.b)
 	for _, r := range m.recs {
 		// An SNMP device lists every interface it has; host collectors mark theirs with a scope.
 		if attrString(r, "scope") != "host_interface" && m.b.Target.Transport != "snmp" {
@@ -506,15 +545,20 @@ func (m *mapper) network() {
 		}
 		mac := strings.ToLower(strings.ReplaceAll(attrString(r, "mac_address"), "-", ":"))
 		if target := m.b.Target.Address; target != "" && ipv4 == target && mac != "" {
-			setFacts(m.b.Target.ID, func(f *hostFacts) { f.mac = mac })
+			setFacts(factsKey(m.b), func(f *hostFacts) { f.mac = mac })
 		}
 		iface := []string{"agentless.network.interface.name", name, "agentless.network.interface.mac", mac,
 			"agentless.network.interface.ipv4", ipv4, "agentless.network.interface.ipv6", ipv6}
-		for _, d := range []struct{ direction, bytes, errors string }{{"receive", "received_bytes", "receive_errors"}, {"transmit", "sent_bytes", "send_errors"}} {
+		for _, d := range []struct{ direction, bytes, errors, drops string }{{"receive", "received_bytes", "receive_errors", "receive_drops"}, {"transmit", "sent_bytes", "send_errors", "send_drops"}} {
 			if v, ok := val(r, d.bytes); ok {
 				m.gauge("system.network.io", "By", v, append([]string{"device", name, "direction", d.direction}, iface...)...)
 			}
-			if v, ok := val(r, d.errors); ok && v > 0 {
+			v, _ := val(r, d.errors)
+			if withDrops {
+				drops, _ := val(r, d.drops)
+				v += drops
+			}
+			if v > 0 {
 				m.gauge("system.network.errors", "1", v, "device", name, "direction", d.direction)
 			}
 		}
@@ -523,14 +567,18 @@ func (m *mapper) network() {
 			v, ok := m.rates.get(r.ID, counter)
 			return v * 8 / 1024, ok
 		}
-		perMin := func(counter string) (float64, bool) {
-			v, ok := m.rates.get(r.ID, counter)
-			return v * 60, ok
+		perMin := func(errors, drops string) float64 {
+			v, _ := m.rates.get(r.ID, errors)
+			if withDrops {
+				d, _ := m.rates.get(r.ID, drops)
+				v += d
+			}
+			return v * 60
 		}
 		if in, ok := kib("received_bytes"); ok {
 			out, _ := kib("sent_bytes")
-			inErr, _ := perMin("receive_errors")
-			outErr, _ := perMin("send_errors")
+			inErr := perMin("receive_errors", "receive_drops")
+			outErr := perMin("send_errors", "send_drops")
 			haveRates = true
 			recvKib, sentKib, recvErr, sentErr = recvKib+in, sentKib+out, recvErr+inErr, sentErr+outErr
 			m.gauge("agentless.network.interface.received_kibs", "Kib/s", in, iface...)
@@ -542,20 +590,25 @@ func (m *mapper) network() {
 	if !haveRates {
 		return
 	}
-	if recvKib > 0 {
-		m.gauge("agentless.network.throughput.received_kibps", "KiBy/s", recvKib)
-	}
-	if sentKib > 0 {
-		m.gauge("agentless.network.throughput.sent_kibps", "KiBy/s", sentKib)
-	}
-	if recvKib+sentKib > 0 {
-		m.gauge("agentless.network.throughput.total_kibps", "KiBy/s", recvKib+sentKib)
-	}
+	m.throughput(recvKib, sentKib)
 	if recvErr > 0 {
 		m.gauge("agentless.network.errors_per_min.summary", "1", recvErr, "direction", "receive")
 	}
 	if sentErr > 0 {
 		m.gauge("agentless.network.errors_per_min.summary", "1", sentErr, "direction", "transmit")
+	}
+}
+
+// throughput emits the host's total network rates in KiB/s; a zero rate is left out.
+func (m *mapper) throughput(received, sent float64) {
+	if received > 0 {
+		m.gauge("agentless.network.throughput.received_kibps", "KiBy/s", received)
+	}
+	if sent > 0 {
+		m.gauge("agentless.network.throughput.sent_kibps", "KiBy/s", sent)
+	}
+	if received+sent > 0 {
+		m.gauge("agentless.network.throughput.total_kibps", "KiBy/s", received+sent)
 	}
 }
 
@@ -768,8 +821,22 @@ func (m *mapper) services() {
 		}
 		g("agentless.service.shared_process", "1", "shared_process")
 	}
+	count := float64(len(svcs))
+	if onVCenterAppliance(m.b) { // its vMon services count too, each once
+		units := map[string]bool{}
+		for _, r := range svcs {
+			units[attrString(r, "name")] = true
+		}
+		for _, s := range m.facts.vmon {
+			if units[s.name] || units[s.name+".service"] {
+				continue
+			}
+			up, down, broken := vmonTally(s.state, s.startType)
+			count, running, stopped, failed = count+1, running+up, stopped+down, failed+broken
+		}
+	}
 	if len(svcs) > 0 && !m.b.Health.Partial {
-		m.gauge("agentless.service.count", "1", float64(len(svcs)))
+		m.gauge("agentless.service.count", "1", count)
 		m.gauge("agentless.service.running_count", "1", running)
 		m.gauge("agentless.service.stopped_count", "1", stopped)
 		m.gauge("agentless.service.failed_count", "1", failed)
@@ -793,6 +860,8 @@ func hostType(class asset.Class, os string) string {
 		return "Linux Workstation"
 	case asset.Hypervisor:
 		return "Hypervisor"
+	case asset.VirtualizationManager:
+		return "Virtualization Manager"
 	case asset.NetworkDevice:
 		return "Network Device"
 	case asset.Firewall:
@@ -838,28 +907,40 @@ func legacyResource(b hm.Batch) []*common.KeyValue {
 				failure = "unknown"
 			}
 		}
-		setFacts(b.Target.ID, func(f *hostFacts) { f.failure = failure })
+		setFacts(factsKey(b), func(f *hostFacts) { f.failure = failure })
 	}
-	f := getFacts(b.Target.ID)
+	id := factsKey(b)
+	f := getFacts(id)
 	ignored := b.Health.Status == "ignored"
 	failed := f.failure != "" && !ignored
-	ip := b.Target.Address
-	if b.Target.Transport == "vsphere" {
-		ip = vsphereHost(ip)
+	transport := b.Target.Transport
+	if onVCenterAppliance(b) {
+		transport = "vsphere" // a vCenter appliance is the vCenter's resource, whichever group reports
 	}
-	if ip == "" && net.ParseIP(b.Target.ID) != nil {
-		ip = b.Target.ID
+	ip := b.Target.Address
+	if transport == "vsphere" {
+		ip = hm.AddressHost(ip)
+	}
+	if ip == "" && net.ParseIP(id) != nil {
+		ip = id
 	}
 	osType := strings.ToLower(b.Target.OS)
+	if f.res["os.type"] != "" {
+		osType = f.res["os.type"]
+	}
+	class := b.Target.Class
+	if f.vcenter {
+		class = asset.VirtualizationManager
+	}
 	name := f.res["host.name"]
-	for _, fallback := range []string{b.Target.Labels["hostname"], b.Target.Address, b.Target.ID} {
+	for _, fallback := range []string{b.Target.Labels["hostname"], b.Target.Address, id} {
 		if name == "" {
 			name = fallback
 		}
 	}
 	protocol := ""
 	if !failed && !ignored {
-		protocol = map[string]string{"winrm": "WinRM", "ssh": "SSH", "snmp": "SNMP", "vsphere": "vSphere"}[b.Target.Transport]
+		protocol = map[string]string{"winrm": "WinRM", "ssh": "SSH", "snmp": "SNMP", "vsphere": "vSphere"}[transport]
 	}
 	status := "monitoring"
 	if failed {
@@ -867,8 +948,8 @@ func legacyResource(b hm.Batch) []*common.KeyValue {
 	} else if ignored {
 		status = "ignored"
 	}
-	pairs := []string{"host.name", name, "host.id", b.Target.ID, "agentless.machine.id", f.res["agentless.machine.id"], "host.ip", ip, "host.mac", f.mac,
-		"host.domain", f.res["host.domain"], "host.type", hostType(b.Target.Class, osType), "os.type", osType, "os.name", f.res["os.name"], "os.version", f.res["os.version"],
+	pairs := []string{"host.name", name, "host.id", id, "agentless.machine.id", f.res["agentless.machine.id"], "host.ip", ip, "host.mac", f.mac,
+		"host.domain", f.res["host.domain"], "host.type", hostType(class, osType), "os.type", osType, "os.name", f.res["os.name"], "os.version", f.res["os.version"],
 		"os.kernel.version", f.res["os.kernel.version"], "device.manufacturer", f.res["device.manufacturer"], "device.model.name", f.res["device.model.name"],
 		"device.serial.number", f.res["device.serial.number"], "agentless.platform.type", f.res["agentless.platform.type"],
 		"agent.id", b.CollectorID, "service.name", "ceburu-host-monitor", "telemetry.sdk.name", "ceburu.agentless", "telemetry.sdk.language", "go",
@@ -876,12 +957,25 @@ func legacyResource(b hm.Batch) []*common.KeyValue {
 	if failed {
 		pairs = append(pairs, "agentless.monitoring.error_situation", errorSituation(f.failure))
 	}
-	pairs = append(pairs, "ceburu.transport", b.Target.Transport)
+	for _, key := range vsphereResourceKeys {
+		pairs = append(pairs, key, f.res[key])
+	}
+	if transport != "vsphere" && class != asset.Hypervisor && class != asset.VirtualizationManager {
+		pairs = append(pairs, vmGuestAttributes(ip)...)
+	}
+	pairs = append(pairs, "ceburu.transport", transport)
 	attrs := iisResource(f.iis)
 	for i := 0; i < len(pairs); i += 2 {
 		if pairs[i+1] != "" {
 			attrs = append(attrs, textAttribute(pairs[i], pairs[i+1]))
 		}
+	}
+	if secondary := b.Target.Labels["secondary_ips"]; secondary != "" { // a target created for a vCenter VM
+		var values []*common.AnyValue
+		for _, ip := range strings.Split(secondary, ",") {
+			values = append(values, &common.AnyValue{Value: &common.AnyValue_StringValue{StringValue: ip}})
+		}
+		attrs = append(attrs, &common.KeyValue{Key: "agentless.host.secondary_ips", Value: &common.AnyValue{Value: &common.AnyValue_ArrayValue{ArrayValue: &common.ArrayValue{Values: values}}}})
 	}
 	for _, key := range sortedKeys(b.Target.Labels) {
 		attrs = append(attrs, textAttribute("ceburu.target.label."+key, b.Target.Labels[key]))

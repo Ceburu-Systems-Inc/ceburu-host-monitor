@@ -3,10 +3,12 @@ package hypervisor
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	_ "embed"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +20,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf16"
 
@@ -57,9 +60,7 @@ func Builtin(executor transport.Executor, credentials transport.Credentials) hos
 			if credentials == nil {
 				return hostmonitor.Result{}, transport.ErrCredentials
 			}
-			return transport.WithCredentials(ctx, credentials, req.Target, func(credential transport.Credential) (hostmonitor.Result, error) {
-				return collectVSphere(ctx, req, credential)
-			})
+			return collectVSphereTarget(ctx, req, credentials, executor)
 		}
 		kind := strings.ToLower(req.Target.Options.Hypervisor)
 		if kind == "" {
@@ -73,6 +74,11 @@ func Builtin(executor transport.Executor, credentials transport.Credentials) hos
 			return hostmonitor.Result{}, errors.New("hypervisor command collection requires an executor")
 		}
 		switch kind {
+		case hostmonitor.HypervisorVCenterAppliance:
+			if req.Target.Transport != "local" || req.Target.Resource == "" {
+				return hostmonitor.Result{}, transport.ErrUnsupported
+			}
+			return collectLocalVMon(ctx, req, executor)
 		case "hyperv":
 			if req.Target.OS != "windows" || (req.Target.Transport != "local" && req.Target.Transport != "winrm" && req.Target.Transport != "ssh") {
 				return hostmonitor.Result{}, transport.ErrUnsupported
@@ -359,7 +365,8 @@ func validUUID(s string) bool {
 	return true
 }
 
-func collectVSphere(ctx context.Context, req hostmonitor.Request, credential transport.Credential) (hostmonitor.Result, error) {
+// collectVSphere reads a vSphere endpoint's inventory, after admitVSphere lets it sign in.
+func collectVSphere(ctx context.Context, req hostmonitor.Request, credential transport.Credential, executor transport.Executor) (hostmonitor.Result, error) {
 	result := hostmonitor.Result{Records: []hostmonitor.Record{}}
 	endpoint, err := vsphereURL(req.Target)
 	if err != nil {
@@ -368,10 +375,6 @@ func collectVSphere(ctx context.Context, req hostmonitor.Request, credential tra
 	if credential.Username == "" || credential.Password == "" {
 		return result, transport.ErrCredentials
 	}
-	client := soap.NewClient(endpoint, false)
-	defer client.CloseIdleConnections()
-	client.Timeout = 30 * time.Second
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	responseBytes := req.MaxOutputBytes * 2
 	if responseBytes < 1<<20 {
 		responseBytes = 1 << 20
@@ -379,33 +382,24 @@ func collectVSphere(ctx context.Context, req hostmonitor.Request, credential tra
 	if responseBytes > 8<<20 {
 		responseBytes = 8 << 20
 	}
-	if credential.TLSCAFile != "" {
-		if err = client.SetRootCAs(credential.TLSCAFile); err != nil {
-			return result, transport.ErrCredentials
+	key := sessionKey(endpoint, credential, responseBytes, req.Target.VSphereSkipVerify)
+	admit := func(about types.AboutInfo) error { return admitVSphere(ctx, req.Target, about) }
+	c, created := takeSession(ctx, key)
+	if c != nil {
+		if err = admit(c.ServiceContent.About); err != nil {
+			cleanup, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			endSession(cleanup, c)
+			cancel()
+			return result, err
 		}
-	}
-	if credential.TLSCertFile != "" || credential.TLSKeyFile != "" {
-		cert, e := tls.LoadX509KeyPair(credential.TLSCertFile, credential.TLSKeyFile)
-		if e != nil {
-			return result, transport.ErrCredentials
+	} else {
+		if c, err = vsphereLogin(ctx, endpoint, credential, responseBytes, req.Target.VSphereSkipVerify, admit); err != nil {
+			return result, err
 		}
-		client.SetCertificate(cert)
+		created = time.Now()
 	}
-	// govmomi configures TLS on its concrete http.Transport; wrap it afterward.
-	client.Transport = boundedTransport{base: client.Transport, max: int64(responseBytes)}
-	vim, err := vim25.NewClient(ctx, client)
-	if err != nil {
-		return result, providerError(ctx, "connection")
-	}
-	c := &govmomi.Client{Client: vim, SessionManager: session.NewManager(vim)}
-	if err = c.Login(ctx, url.UserPassword(credential.Username, credential.Password)); err != nil {
-		if soap.IsSoapFault(err) {
-			if _, rejected := soap.ToSoapFault(err).VimFault().(types.InvalidLogin); rejected {
-				return result, transport.ErrCredentials // the next name in the pool may fit
-			}
-		}
-		return result, providerError(ctx, "login")
-	}
+	healthy := false
+	var vc *vcenterInventory
 	var inventory *view.ContainerView
 	var token string
 	collector := c.PropertyCollector().Reference()
@@ -418,15 +412,37 @@ func collectVSphere(ctx context.Context, req hostmonitor.Request, credential tra
 		if inventory != nil {
 			_ = inventory.Destroy(cleanup)
 		}
-		_ = c.Logout(cleanup)
+		if healthy && vc != nil {
+			putSession(key, c, created)
+		} else {
+			endSession(cleanup, c)
+		}
 	}()
-	inventory, err = view.NewManager(c.Client).CreateContainerView(ctx, c.ServiceContent.RootFolder, []string{"HostSystem", "VirtualMachine", "Datastore", "Network"}, true)
+	containers := []string{"HostSystem", "VirtualMachine", "Datastore", "Network"}
+	hostPaths := append([]string{"summary", "summary.quickStats.overallCpuUsage", "summary.quickStats.overallMemoryUsage", "summary.quickStats.uptime"}, hostConfigPaths...)
+	datastorePaths, networkPaths := []string{"summary", "vm"}, []string{"name"}
+	if isVCenter(c.ServiceContent.About) {
+		names, e := managedHostNames(ctx, c.Client)
+		if e != nil {
+			return result, providerError(ctx, "host inventory")
+		}
+		recordOwnership(req.Target.ID, names)
+		vc = newVCenterInventory(req.Target, c.ServiceContent.About)
+		containers = append(containers, vcenterTypes...)
+		hostPaths = append(hostPaths, "parent")
+		datastorePaths = append(datastorePaths, "parent", "host")
+		networkPaths = append(networkPaths, "parent", "summary.accessible", "host", "vm")
+	}
+	inventory, err = view.NewManager(c.Client).CreateContainerView(ctx, c.ServiceContent.RootFolder, containers, true)
 	if err != nil {
 		return result, providerError(ctx, "inventory view")
 	}
-	hostPaths := append([]string{"summary", "summary.quickStats.overallCpuUsage", "summary.quickStats.overallMemoryUsage", "summary.quickStats.uptime"}, hostConfigPaths...)
-	props := []types.PropertySpec{{Type: "HostSystem", PathSet: hostPaths}, {Type: "VirtualMachine", PathSet: []string{"summary", "summary.quickStats.overallCpuUsage", "summary.quickStats.overallCpuDemand", "summary.quickStats.guestMemoryUsage", "summary.quickStats.hostMemoryUsage", "summary.quickStats.balloonedMemory", "summary.quickStats.swappedMemory", "summary.quickStats.uptimeSeconds", "guest.toolsVersion", "snapshot"}}, {Type: "Datastore", PathSet: []string{"summary", "vm"}}, {Type: "Network", PathSet: []string{"name"}}}
 	object := types.ObjectSpec{Obj: inventory.Reference(), Skip: types.NewBool(true), SelectSet: []types.BaseSelectionSpec{&types.TraversalSpec{Type: "ContainerView", Path: "view"}}}
+	props := []types.PropertySpec{{Type: "HostSystem", PathSet: hostPaths}, {Type: "VirtualMachine", PathSet: []string{"summary", "summary.quickStats.overallCpuUsage", "summary.quickStats.overallCpuDemand", "summary.quickStats.guestMemoryUsage", "summary.quickStats.hostMemoryUsage", "summary.quickStats.balloonedMemory", "summary.quickStats.swappedMemory", "summary.quickStats.uptimeSeconds", "guest.toolsVersion", "snapshot"}}, {Type: "Datastore", PathSet: datastorePaths}, {Type: "Network", PathSet: networkPaths}}
+	if vc != nil {
+		props = append(props, vcenterProps...)
+		props[1].PathSet = append(props[1].PathSet, "guest.guestFamily", "guest.net")
+	}
 	pageSize := req.MaxRecords + 1
 	if pageSize > 128 {
 		pageSize = 128
@@ -436,11 +452,17 @@ func collectVSphere(ctx context.Context, req hostmonitor.Request, credential tra
 		return result, providerError(ctx, "property retrieval")
 	}
 	var rows []*hostmonitor.Record
-	plan := perfPlan{nics: map[string]*hostmonitor.Record{}, datastores: map[string]*hostmonitor.Record{}}
+	plan := perfPlan{samples: 1, nics: map[string]*hostmonitor.Record{}, datastores: map[string]*hostmonitor.Record{}, managed: vc != nil}
+	if vc != nil {
+		plan.samples = perfSampleCount(req.Interval)
+	}
 	current := page.Returnval
 	for current != nil {
 		token = current.Token
 		for _, content := range current.Objects {
+			if vc != nil && vc.observe(content) {
+				continue
+			}
 			if requiredMissing(content) {
 				return hostmonitor.Result{}, providerError(ctx, "property access")
 			}
@@ -450,14 +472,22 @@ func collectVSphere(ctx context.Context, req hostmonitor.Request, credential tra
 			}
 			primary := &row
 			rows = append(rows, primary)
+			if vc != nil {
+				vc.track(content, primary)
+			}
 			switch content.Obj.Type {
 			case "HostSystem":
-				plan.hosts = append(plan.hosts, perfTarget{content.Obj, primary})
+				if row.Attributes["connection_state"] == string(types.HostSystemConnectionStateConnected) || vc == nil {
+					plan.hosts = append(plan.hosts, perfTarget{content.Obj, primary})
+				}
 				for _, derived := range hostConfigRecords(content, row) {
 					d := derived
 					rows = append(rows, &d)
 					if d.Attributes["kind"] == "physical_nic" {
 						plan.nics[content.Obj.Value+"\x00"+attrText(d, "device")] = &d
+						if vc != nil {
+							vc.nics = append(vc.nics, &d)
+						}
 					}
 				}
 			case "VirtualMachine":
@@ -466,6 +496,11 @@ func collectVSphere(ctx context.Context, req hostmonitor.Request, credential tra
 				for _, s := range snapshots {
 					d := s
 					rows = append(rows, &d)
+				}
+				if plan.managed {
+					for _, name := range []string{"cpu.demand", "memory.used", "memory.ballooned", "memory.swapped"} {
+						delete(primary.Metrics, name)
+					}
 				}
 				if row.Attributes["state"] == string(types.VirtualMachinePowerStatePoweredOn) {
 					plan.vms = append(plan.vms, perfTarget{content.Obj, primary})
@@ -477,6 +512,9 @@ func collectVSphere(ctx context.Context, req hostmonitor.Request, credential tra
 			}
 		}
 		if token == "" {
+			if vc != nil {
+				vc.complete = true
+			}
 			break
 		}
 		if len(rows) >= req.MaxRecords {
@@ -495,6 +533,32 @@ func collectVSphere(ctx context.Context, req hostmonitor.Request, credential tra
 		}
 		result.Partial = true
 	}
+	if vc != nil {
+		cursor := readCursor(req.Cursor)
+		derived := vc.records()
+		derived = append(derived, vc.alarms(ctx, c.Client, &derived[0])...)
+		events, now := vc.events(ctx, c.Client, &cursor)
+		derived = append(append(derived, events...), vc.tasks(ctx, c.Client, &cursor, now)...)
+		var vms []*hostmonitor.Record
+		for _, row := range rows {
+			if row.Attributes["kind"] == "virtual_machine" {
+				vms = append(vms, row)
+			}
+		}
+		appliance := vc.applianceRecords(ctx, c.Client, key, url.UserPassword(credential.Username, credential.Password), vms)
+		appliance = append(appliance, vc.applianceSSH(ctx, executor, appliance, req.Interval)...)
+		vc.guests(vms, appliance)
+		if len(appliance) > 0 && hostmonitor.UsableHostname(attrText(appliance[0], "hostname")) {
+			setAttr(derived[0], "hostname", attrText(appliance[0], "hostname"))
+		}
+		derived = append(derived, appliance...)
+		for i := range derived {
+			rows = append(rows, &derived[i])
+		}
+		if result.Cursor, err = json.Marshal(cursor); err != nil {
+			return hostmonitor.Result{}, err
+		}
+	}
 	sort.SliceStable(rows, func(i, j int) bool { return recordRank(*rows[i]) < recordRank(*rows[j]) })
 	add := appender(req, &result)
 	for _, row := range rows {
@@ -502,20 +566,120 @@ func collectVSphere(ctx context.Context, req hostmonitor.Request, credential tra
 			break
 		}
 	}
+	healthy = true
 	return result, nil
+}
+
+// vsphereLogin opens a SOAP session; collectVSphere keeps it for later polls of the same endpoint.
+func vsphereLogin(ctx context.Context, endpoint *url.URL, credential transport.Credential, responseBytes int, skipVerify bool, admit func(types.AboutInfo) error) (*govmomi.Client, error) {
+	var err error
+	client := soap.NewClient(endpoint, skipVerify)
+	client.Timeout = 30 * time.Second
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	if credential.TLSCAFile != "" {
+		if err = client.SetRootCAs(credential.TLSCAFile); err != nil {
+			return nil, transport.ErrCredentials
+		}
+	}
+	if credential.TLSCertFile != "" || credential.TLSKeyFile != "" {
+		cert, e := tls.LoadX509KeyPair(credential.TLSCertFile, credential.TLSKeyFile)
+		if e != nil {
+			return nil, transport.ErrCredentials
+		}
+		client.SetCertificate(cert)
+	}
+	// govmomi configures TLS on its concrete http.Transport; wrap it afterward.
+	client.Transport = boundedTransport{base: client.Transport, max: int64(responseBytes)}
+	vim, err := vim25.NewClient(ctx, client)
+	if err != nil {
+		client.CloseIdleConnections()
+		return nil, providerError(ctx, "connection")
+	}
+	if err = admit(vim.ServiceContent.About); err != nil {
+		client.CloseIdleConnections()
+		return nil, err
+	}
+	c := &govmomi.Client{Client: vim, SessionManager: session.NewManager(vim)}
+	if err = c.Login(ctx, url.UserPassword(credential.Username, credential.Password)); err != nil {
+		client.CloseIdleConnections()
+		if soap.IsSoapFault(err) {
+			if _, rejected := soap.ToSoapFault(err).VimFault().(types.InvalidLogin); rejected {
+				return nil, transport.ErrCredentials // the next name in the pool may fit
+			}
+		}
+		return nil, providerError(ctx, "login")
+	}
+	return c, nil
+}
+
+// sessionMaxAge bounds how long a kept SOAP session is reused before collectVSphere logs in again.
+const sessionMaxAge = 20 * time.Minute
+
+type keptSession struct {
+	client  *govmomi.Client
+	created time.Time
+}
+
+var sessions = struct {
+	sync.Mutex
+	byKey map[string]keptSession
+}{byKey: map[string]keptSession{}}
+
+func sessionKey(endpoint *url.URL, credential transport.Credential, responseBytes int, skipVerify bool) string {
+	sum := sha256.Sum256([]byte(strings.Join([]string{endpoint.String(), credential.Username, credential.Password, credential.TLSCAFile, credential.TLSCertFile, credential.TLSKeyFile, strconv.Itoa(responseBytes), strconv.FormatBool(skipVerify)}, "\x00")))
+	return hex.EncodeToString(sum[:])
+}
+
+// takeSession hands out the kept session for key while it is young and the server still knows it.
+func takeSession(ctx context.Context, key string) (*govmomi.Client, time.Time) {
+	sessions.Lock()
+	kept, ok := sessions.byKey[key]
+	delete(sessions.byKey, key)
+	sessions.Unlock()
+	if !ok {
+		return nil, time.Time{}
+	}
+	if time.Since(kept.created) < sessionMaxAge {
+		if user, err := kept.client.SessionManager.UserSession(ctx); err == nil && user != nil {
+			return kept.client, kept.created
+		}
+	}
+	cleanup, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	endSession(cleanup, kept.client)
+	return nil, time.Time{}
+}
+
+func putSession(key string, c *govmomi.Client, created time.Time) {
+	sessions.Lock()
+	previous, ok := sessions.byKey[key]
+	sessions.byKey[key] = keptSession{c, created}
+	sessions.Unlock()
+	if ok {
+		cleanup, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		endSession(cleanup, previous.client)
+	}
+}
+
+func endSession(ctx context.Context, c *govmomi.Client) {
+	_ = c.Logout(ctx)
+	c.Client.CloseIdleConnections()
 }
 
 // recordRank keeps the records the ESXi pages cannot do without ahead of bulk inventory, so a
 // record or byte budget sheds inventory first.
 func recordRank(r hostmonitor.Record) int {
 	switch r.Attributes["kind"] {
-	case "hypervisor_host":
+	case "vcenter", "appliance": // the vCenter's own identity leads, ahead of its hosts
+		return -1
+	case "vcenter_uplinks", "vcenter_events", "vcenter_tasks", "hypervisor_host":
 		return 0
-	case "datastore":
+	case "cluster", "datastore", "alarm", "failed_task", "appliance_service", "appliance_filesystem", "appliance_nic", "appliance_disk", "appliance_interface":
 		return 1
 	case "virtual_machine":
 		return 2
-	case "vm_snapshot":
+	case "vm_snapshot", "appliance_process":
 		return 3
 	}
 	return 4
@@ -595,6 +759,7 @@ func vsphereRecord(content types.ObjectContent) (hostmonitor.Record, error) {
 				setAttr(row, "version", p.Version)
 				setAttr(row, "build", p.Build)
 				setAttr(row, "api_version", p.ApiVersion)
+				setAttr(row, "os_type", p.OsType)
 				setAttr(row, "license_product", p.LicenseProductName)
 				setAttr(row, "license_version", p.LicenseProductVersion)
 			}
@@ -621,10 +786,15 @@ func vsphereRecord(content types.ObjectContent) (hostmonitor.Record, error) {
 			row.Attributes["uuid"] = summary.Config.Uuid
 			setAttr(row, "instance_uuid", summary.Config.InstanceUuid)
 			row.Attributes["moref"] = content.Obj.Value
+			if summary.Config.Template {
+				row.Attributes["template"] = true
+			}
 			guestOS := summary.Config.GuestFullName
 			if g := summary.Guest; g != nil {
 				guestOS = firstNonEmpty(g.GuestFullName, guestOS)
 				setAttr(row, "guest_ip", g.IpAddress)
+				setAttr(row, "guest_hostname", g.HostName)
+				setAttr(row, "guest_id", g.GuestId)
 				setAttr(row, "tools_status", g.ToolsRunningStatus)
 			}
 			setAttr(row, "guest_os", guestOS)
@@ -647,6 +817,9 @@ func vsphereRecord(content types.ObjectContent) (hostmonitor.Record, error) {
 			row.Attributes["name"] = summary.Name
 			row.Attributes["storage_type"] = summary.Type
 			row.Attributes["accessible"] = summary.Accessible
+			if summary.MultipleHostAccess != nil {
+				row.Attributes["shared"] = *summary.MultipleHostAccess
+			}
 			row.Attributes["maintenance_mode"] = firstNonEmpty(summary.MaintenanceMode, "normal")
 			setAttr(row, "uuid", uuidFromURL(summary.Url))
 			if summary.Accessible {
@@ -663,8 +836,17 @@ func vsphereRecord(content types.ObjectContent) (hostmonitor.Record, error) {
 			return row, errors.New("vSphere returned an unsupported summary type")
 		}
 		for _, stat := range content.PropSet {
-			if text, ok := stat.Val.(string); ok && stat.Name == "guest.toolsVersion" && text != "" {
-				row.Attributes["tools_version"] = text
+			if nics, ok := stat.Val.(types.ArrayOfGuestNicInfo); ok && stat.Name == "guest.net" {
+				guestNetwork(row, nics.GuestNicInfo)
+				continue
+			}
+			if text, ok := stat.Val.(string); ok && text != "" {
+				switch stat.Name {
+				case "guest.toolsVersion":
+					row.Attributes["tools_version"] = text
+				case "guest.guestFamily":
+					row.Attributes["guest_family"] = text
+				}
 				continue
 			}
 			value, ok := stat.Val.(int32)

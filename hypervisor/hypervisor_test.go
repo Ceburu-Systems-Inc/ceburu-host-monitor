@@ -18,15 +18,16 @@ import (
 )
 
 type fakeExecutor struct {
-	calls []transport.Command
-	run   func(transport.Command) ([]byte, error)
+	calls   []transport.Command
+	targets []hostmonitor.Target
+	run     func(transport.Command) ([]byte, error)
 }
 
-func (f *fakeExecutor) Run(ctx context.Context, _ hostmonitor.Target, c transport.Command, _ int) ([]byte, error) {
+func (f *fakeExecutor) Run(ctx context.Context, target hostmonitor.Target, c transport.Command, _ int) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	f.calls = append(f.calls, c)
+	f.calls, f.targets = append(f.calls, c), append(f.targets, target)
 	return f.run(c)
 }
 func request(kind string) hostmonitor.Request {

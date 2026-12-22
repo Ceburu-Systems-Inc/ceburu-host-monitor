@@ -11,7 +11,9 @@ import (
 	"time"
 
 	hostmonitor "github.com/Ceburu-Systems-Inc/ceburu-host-monitor"
+	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/hypervisor"
 	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/sweep"
+	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/transport"
 )
 
 // Service runs one config at a time. Reload swaps it for another.
@@ -32,8 +34,9 @@ func New(collectors map[hostmonitor.Group]hostmonitor.Collector, sink hostmonito
 	return &Service{Collectors: collectors, Sink: sink, Logger: logger, reload: make(chan hostmonitor.Config, 1)}
 }
 
-// NewEngine wires discovery to the same sink and collectors monitoring uses. The system collector is
-// what proves a login works: its answer confirms the guess and names the host.
+// NewEngine wires discovery to the same sink and collectors monitoring uses. The system collector (the
+// hypervisor collector for a vSphere endpoint) is what proves a login works: its answer confirms the
+// guess and names the host. On a vCenter Server appliance the appliance's own names are not swept.
 func NewEngine(cfg hostmonitor.Config, collectors map[hostmonitor.Group]hostmonitor.Collector, sink hostmonitor.Sink, logger *slog.Logger) (*sweep.Engine, error) {
 	store, err := sweep.OpenStore(cfg.Discovery.StatePath, max(cfg.Discovery.MaxHosts*2, 1024))
 	if err != nil {
@@ -43,7 +46,19 @@ func NewEngine(cfg hostmonitor.Config, collectors map[hostmonitor.Group]hostmoni
 	for _, t := range cfg.Targets {
 		skip[t.Address] = true
 	}
-	return &sweep.Engine{Config: cfg.Discovery, Credentials: cfg.Credentials, WinRM: cfg.WinRM, CollectorID: cfg.CollectorID, Store: store, Sink: sink, Identify: collectors[hostmonitor.System], Logger: logger, Skip: skip, Exclude: cfg.ExcludeDevices}, nil
+	if local, ok := hostmonitor.DetectLocalVCenter(); ok {
+		for _, name := range local.Names {
+			skip[name] = true
+		}
+	}
+	return &sweep.Engine{Config: cfg.Discovery, Credentials: cfg.Credentials, WinRM: cfg.WinRM, VSphere: cfg.VSphere, CollectorID: cfg.CollectorID, Store: store, Sink: sink, Identify: hostmonitor.CollectorFunc(func(ctx context.Context, req hostmonitor.Request) (hostmonitor.Result, error) {
+		collector := collectors[req.Group]
+		if collector == nil {
+			return hostmonitor.Result{}, transport.ErrUnsupported
+		}
+		return collector.Collect(ctx, req)
+	}), Logger: logger, Skip: skip, Exclude: cfg.ExcludeDevices, Guests: hypervisor.GuestVMs, VCenterOwner: hypervisor.VCenterOwner,
+		AwaitVCenters: func(ctx context.Context) { hypervisor.AwaitVCenters(ctx, cfg.WithLocalVCenter().PossibleVCenters()) }}, nil
 }
 
 // WithDiscovered adds the devices discovery logged in to. Targets written by hand win: a discovered one
@@ -160,17 +175,25 @@ func (s *Service) runConfig(ctx context.Context, base hostmonitor.Config) (*host
 	defer s.set(nil, nil)
 	cfgCtx, stopConfig := context.WithCancel(ctx)
 	changed := make(chan struct{}, 1)
+	notify := func() {
+		select {
+		case changed <- struct{}{}:
+		default:
+		}
+	}
 	var background sync.WaitGroup
 	if engine != nil {
 		background.Add(1)
 		go func() {
 			defer background.Done()
-			engine.Run(cfgCtx, func() {
-				select {
-				case changed <- struct{}{}:
-				default:
-				}
-			})
+			engine.Run(cfgCtx, notify)
+		}()
+	}
+	if local, ok := hostmonitor.DetectLocalVCenter(); ok && local.Provisional {
+		background.Add(1)
+		go func() {
+			defer background.Done()
+			awaitLocalVCenter(cfgCtx, local, notify)
 		}()
 	}
 	defer background.Wait()
@@ -212,6 +235,33 @@ func (s *Service) runConfig(ctx context.Context, base hostmonitor.Config) (*host
 			stop()
 			return nil, FinishRun(<-finished)
 		}
+	}
+}
+
+// localVCenterRetry is how often a provisional identity of the vCenter Server appliance the agent
+// runs on is checked again.
+var localVCenterRetry = time.Minute
+
+// awaitLocalVCenter checks the provisional identity of the appliance the agent runs on again until
+// its certificate names it, and calls changed when the identity differs from the provisional one:
+// the runner is then built again with the appliance's vCenter at its real name.
+func awaitLocalVCenter(ctx context.Context, provisional hostmonitor.LocalAppliance, changed func()) {
+	ticker := time.NewTicker(localVCenterRetry)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		local, ok := hostmonitor.DetectLocalVCenter()
+		if ok && local.Provisional {
+			continue
+		}
+		if !ok || local.Endpoint != provisional.Endpoint || !slices.Equal(local.Names, provisional.Names) {
+			changed()
+		}
+		return
 	}
 }
 

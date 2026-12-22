@@ -59,10 +59,45 @@ type Target struct {
 	Options   TargetOptions      `json:"options,omitempty"`
 	Groups    []Group            `json:"groups,omitempty"`
 	Intervals map[Group]Duration `json:"intervals,omitempty"`
+
+	// Bound by Config.Bind for a vsphere target, never read from a file: VSpherePeers are the other
+	// monitored vsphere targets that may be vCenters, whose inventories an ESXi host waits for before
+	// signing in; ExcludeDevices is exclude_devices, the hosts a vCenter leaves out; VSphereSkipVerify
+	// is vsphere.certificate_validation: none.
+	VSpherePeers      []string `json:"-"`
+	ExcludeDevices    []string `json:"-"`
+	VSphereSkipVerify bool     `json:"-"`
+
+	// ApplianceCredentialRefs is credentials.linux, bound by Config.Bind for a vsphere target: the
+	// logins tried for the vCenter appliance's SSH readings.
+	ApplianceCredentialRefs []string `json:"-"`
+
+	// Resource is set by Config.WithLocalVCenter on a vCenter Server appliance, never read from a
+	// file: the ID of the vCenter target whose resource this target's batches report under. On that
+	// vCenter target it is its own ID.
+	Resource string `json:"-"`
+}
+
+// OriginLabel marks a discovered target that exists only because a vCenter reported its VM
+// (OriginVCenterVM); its id is "vm:" and the VM's instance UUID.
+const (
+	OriginLabel       = "origin"
+	OriginVCenterVM   = "vcenter_vm"
+	VCenterVMIDPrefix = "vm:"
+)
+
+// VMGuest is a running Windows or Linux VM a vCenter reported with VMware Tools: its IPv4 guest
+// addresses (primary first) and the identity a target created for it carries.
+type VMGuest struct {
+	InstanceUUID, Hostname string
+	IPs                    []string
 }
 
 // CredentialPool returns every credential name this target may use, in the order configured.
 func (t Target) CredentialPool() []string { return t.CredentialRefs }
+
+// IsLocalVCenter reports whether t is the vCenter of the appliance the agent runs on.
+func (t Target) IsLocalVCenter() bool { return t.Resource != "" && t.Resource == t.ID }
 
 // WinRMSettings are the connection settings every winrm target shares. The zero value is the secure
 // default: HTTPS on 5986 with the listener certificate verified.
@@ -90,7 +125,7 @@ type TargetOptions struct {
 	DNS           *DNSOptions  `json:"dns,omitempty"`
 	Files         []string     `json:"files,omitempty"`
 	RegistryPaths []string     `json:"registry_paths,omitempty"`
-	Hypervisor    string       `json:"hypervisor,omitempty"` // hyperv, libvirt; vsphere transport uses vSphere API
+	Hypervisor    string       `json:"hypervisor,omitempty"` // hyperv, libvirt, vcenter_appliance; vsphere transport uses vSphere API
 	LibvirtURI    string       `json:"libvirt_uri,omitempty"`
 	SNMPVersion   string       `json:"snmp_version,omitempty"` // 3 (default) or 2c (explicit plaintext opt-in)
 	SNMPContext   string       `json:"snmp_context,omitempty"`
@@ -116,6 +151,8 @@ type Request struct {
 	Cursor         json.RawMessage
 	MaxRecords     int
 	MaxOutputBytes int
+	// Interval is the group's poll interval; vSphere sizes its performance window to it.
+	Interval time.Duration
 }
 
 type Result struct {
@@ -171,6 +208,9 @@ type TargetIdentity struct {
 	OS        string            `json:"os"`
 	Transport string            `json:"transport"`
 	Labels    map[string]string `json:"labels,omitempty"`
+	// Resource is the ID of the target whose resource the batch reports under when it is not its own
+	// (Target.Resource).
+	Resource string `json:"resource,omitempty"`
 }
 
 // Sink returns nil only after accepting the batch. A durable Sink can provide

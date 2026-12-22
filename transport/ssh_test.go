@@ -97,6 +97,28 @@ func TestSSHForwardsQuotedArgumentsAndInput(t *testing.T) {
 	}
 }
 
+func TestRawCommandIsSentAsIsOnlyOverSSH(t *testing.T) {
+	target, c, received := sshFixture(t, "result")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	executor := New(fixedCredentials(c))
+	raw := Command{Program: "shell /usr/bin/python3 -u -", Raw: true, Stdin: []byte("print(1)")}
+	if out, err := executor.Run(ctx, target, raw, 1024); err != nil || string(out) != "result" {
+		t.Fatalf("output %q error %v", out, err)
+	}
+	if got := <-received; got != "shell /usr/bin/python3 -u -\nprint(1)" {
+		t.Fatalf("remote command %q", got)
+	}
+	for _, bad := range []Command{{Program: "shell", Args: []string{"x"}, Raw: true}, {Program: "a\nb", Raw: true}} {
+		if _, err := sshCommand(bad); !errors.Is(err, ErrCommand) {
+			t.Fatalf("%+v: %v", bad, err)
+		}
+	}
+	if _, err := executor.Run(ctx, hostmonitor.Target{Transport: "local"}, raw, 1024); !errors.Is(err, ErrCommand) {
+		t.Fatalf("a raw command ran locally: %v", err)
+	}
+}
+
 // Host keys are not verified (like the agent's StrictHostKeyChecking=no), so a server never seen
 // before is accepted without any known_hosts file.
 func TestSSHAcceptsAnyHostKey(t *testing.T) {

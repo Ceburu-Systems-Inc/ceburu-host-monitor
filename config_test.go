@@ -3,12 +3,15 @@ package hostmonitor
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"os"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/asset"
 )
 
 func testConfig() Config {
@@ -373,5 +376,81 @@ func TestPingJoinsSNMPDevicesOnlyByDefault(t *testing.T) {
 	c.Targets = []Target{{ID: "gw", OS: "network", Transport: "ssh", Address: "192.0.2.2", Groups: []Group{Ping}}}
 	if err := c.Validate(); err != nil {
 		t.Fatalf("ping-only target needs no credentials: %v", err)
+	}
+}
+
+func TestVSphereCertificateValidation(t *testing.T) {
+	c := DefaultConfig()
+	if c.Bind(Target{Transport: "vsphere"}).VSphereSkipVerify {
+		t.Fatal("certificates must be verified by default")
+	}
+	c.VSphere.CertificateValidation = "none"
+	if !c.Bind(Target{Transport: "vsphere"}).VSphereSkipVerify || c.Bind(Target{Transport: "winrm"}).VSphereSkipVerify {
+		t.Fatal("none must reach vsphere targets only")
+	}
+	c.VSphere.CertificateValidation = "off"
+	if c.VSphere.validate() == nil {
+		t.Fatal("an unknown certificate_validation must be rejected")
+	}
+}
+
+func TestVSpherePeersAreTheOtherPossibleVCenters(t *testing.T) {
+	c := DefaultConfig()
+	c.ExcludeDevices = []string{"10.0.0.9"}
+	c.Targets = []Target{{ID: "esx", Transport: "vsphere", Class: asset.Hypervisor, Address: "10.0.0.4"}, {ID: "vc", Transport: "vsphere", Address: "10.0.0.3"},
+		{ID: "unknown", Transport: "vsphere", Address: "10.0.0.5"}, {ID: "old", Transport: "vsphere", Address: "10.0.0.9"}, {ID: "win", Transport: "winrm", Address: "10.0.0.6"}}
+	if peers := c.Bind(c.Targets[1]).VSpherePeers; strings.Join(peers, ",") != "unknown" {
+		t.Fatalf("peers of a vCenter %v", peers)
+	}
+	if peers := c.Bind(c.Targets[0]).VSpherePeers; strings.Join(peers, ",") != "vc,unknown" {
+		t.Fatalf("peers of an ESXi host %v", peers)
+	}
+}
+
+func TestAddressHostStripsSchemePortAndPath(t *testing.T) {
+	for in, want := range map[string]string{"10.0.0.7": "10.0.0.7", "10.0.0.7:443": "10.0.0.7", "https://esx1.local/sdk": "esx1.local", "https://esx1.local:8443": "esx1.local", "esx1.local": "esx1.local"} {
+		if got := AddressHost(in); got != want {
+			t.Errorf("%q -> %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestLocalVCenterReusesConfiguredTargets(t *testing.T) {
+	fakeLocalVCenter(t, LocalAppliance{Endpoint: "vcsa.lab", Names: []string{"10.0.0.8", "localhost", "vcsa.lab"}}, true)
+	c := vsphereConfig(Target{ID: "vc", Address: "https://10.0.0.8/sdk", Class: asset.Hypervisor, Labels: map[string]string{"site": "dc"}}, Target{ID: "esx", Address: "10.0.0.4"})
+	c.Targets = append(c.Targets, Target{ID: "me", OS: "linux", Transport: "local", Labels: map[string]string{"owner": "ops"}})
+	got := c.WithLocalVCenter().Targets
+	if len(got) != 3 {
+		t.Fatalf("targets added beside the configured ones: %+v", got)
+	}
+	want := map[string]string{"site": "dc", "owner": "ops"}
+	if vc := got[0]; !vc.IsLocalVCenter() || vc.Class != asset.VirtualizationManager || !maps.Equal(vc.Labels, want) {
+		t.Fatalf("vCenter %+v", vc)
+	}
+	if esx := c.WithLocalVCenter().Bind(got[1]); esx.Resource != "" || !slices.Equal(esx.VSpherePeers, []string{"vc"}) {
+		t.Fatalf("ESXi target %+v: it must wait for the appliance's vCenter", esx)
+	}
+	if me := got[2]; me.Resource != "vc" || me.Address != "10.0.0.8" || !maps.Equal(me.Labels, want) || me.Options.Hypervisor != HypervisorVCenterAppliance {
+		t.Fatalf("appliance OS target %+v", me)
+	}
+	if c.Targets[0].Resource != "" || len(c.Targets[2].Labels) != 1 {
+		t.Fatal("the caller's config was changed")
+	}
+
+	c.Targets[0].Address, c.ExcludeDevices = "10.0.0.8", []string{"10.0.0.8"}
+	if excluded := c.WithLocalVCenter().Targets; excluded[0].Resource != "" || excluded[2].Resource != "" {
+		t.Fatalf("an excluded vCenter was monitored as the appliance: %+v", excluded)
+	}
+
+	fakeLocalVCenter(t, LocalAppliance{}, false)
+	plain := DefaultConfig()
+	plain.CollectorID = "test"
+	plain.Targets = []Target{{ID: "me", OS: "linux", Transport: "local"}}
+	if got := plain.WithLocalVCenter().Targets; len(got) != 1 || got[0].Resource != "" || got[0].Class != "" {
+		t.Fatalf("a machine that is no appliance changed: %+v", got)
+	}
+	plain.Targets = nil
+	if plain.Validate() == nil {
+		t.Fatal("a config without targets is accepted on a machine that is no appliance")
 	}
 }

@@ -27,6 +27,9 @@ type Command struct {
 	Program        string
 	Args           []string
 	Stdin          []byte
+	// Raw sends Program over SSH as the remote command line as it is, for a login shell that is not
+	// POSIX (the vCenter appliance shell); it takes no Args, and no other transport runs it.
+	Raw bool
 }
 
 type Executor interface {
@@ -85,7 +88,7 @@ func (d *Default) Run(ctx context.Context, target hostmonitor.Target, command Co
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if maxOutputBytes <= 0 || command.Program == "" || strings.ContainsRune(command.Program, 0) {
+	if maxOutputBytes <= 0 || command.Program == "" || strings.ContainsRune(command.Program, 0) || command.Raw && target.Transport != "ssh" {
 		return nil, ErrCommand
 	}
 	for _, arg := range command.Args {
