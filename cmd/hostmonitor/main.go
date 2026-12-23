@@ -108,7 +108,11 @@ func run(args []string, stdout io.Writer) error {
 		}
 	}
 	if !*once {
-		return service.FinishRun(service.New(collectors, out.Sink, logger).Run(ctx, cfg))
+		// The Service runs monitoring, discovery when enabled, and on-demand credential tests
+		// (TestCredentials), which resolve credential references as monitoring does.
+		agent := service.New(collectors, out.Sink, logger)
+		agent.Credentials = credentials
+		return service.FinishRun(agent.Run(ctx, cfg))
 	}
 	if engine != nil {
 		if cfg, err = service.WithDiscovered(cfg, engine); err != nil {

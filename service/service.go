@@ -1,5 +1,6 @@
 // Package service keeps discovery and monitoring running together and gives the host agent the
-// controls the backend uses: run discovery now, cancel it, reload the config, and read the status.
+// controls the backend uses: run discovery now, cancel it, test credentials, reload the config, and
+// read the status.
 package service
 
 import (
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	hostmonitor "github.com/Ceburu-Systems-Inc/ceburu-host-monitor"
+	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/credtest"
 	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/hypervisor"
 	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/sweep"
 	"github.com/Ceburu-Systems-Inc/ceburu-host-monitor/transport"
@@ -21,12 +23,20 @@ type Service struct {
 	Collectors map[hostmonitor.Group]hostmonitor.Collector
 	Sink       hostmonitor.Sink
 	Logger     *slog.Logger
+	// Credentials resolves the credential references a credential test names: the agent's own logins.
+	// Nil allows only tests that carry their credentials.
+	Credentials transport.Credentials
 
 	reload chan hostmonitor.Config
 
 	mu     sync.Mutex
 	engine *sweep.Engine
 	runner *hostmonitor.Runner
+	life   context.Context // set while Run is active; ends credential tests with the agent
+
+	testMu     sync.Mutex
+	cancelTest context.CancelFunc // set while a credential test runs
+	testDone   chan struct{}      // closed when that test ends
 }
 
 // New returns a Service; Run starts it.
@@ -115,15 +125,102 @@ func (s *Service) Reload(cfg hostmonitor.Config) error {
 	}
 }
 
-// Status is a snapshot of monitoring and discovery.
-type Status struct {
-	Summary          hostmonitor.Summary      `json:"summary"`
-	Tasks            []hostmonitor.TaskStatus `json:"tasks"`
-	DiscoveryEnabled bool                     `json:"discovery_enabled"`
-	DiscoveryRunning bool                     `json:"discovery_running"`
+// credentialTestTimeout bounds a credential test whose caller set no deadline.
+const credentialTestTimeout = 10 * time.Minute
+
+var (
+	// ErrCredentialTestBusy means a credential test is already running.
+	ErrCredentialTestBusy = errors.New("a credential test is already running")
+	// ErrNotRunning means Run is not active.
+	ErrNotRunning = errors.New("the agent is not running")
+)
+
+// TestCredentials runs the jobs now and returns one result per job, in order. It is on demand, beside
+// monitoring and discovery (enabled or not) and without their workers: one test runs at a time
+// (ErrCredentialTestBusy), as one discovery pass does, and it ends with ctx, its deadline (10 minutes
+// when ctx has none), CancelCredentialTest or the agent. A job's CredentialRef is resolved with
+// Credentials. Jobs carry secrets: they are never logged or written anywhere.
+func (s *Service) TestCredentials(ctx context.Context, jobs []credtest.Job) (results []credtest.JobResult, err error) {
+	s.mu.Lock()
+	life := s.life
+	s.mu.Unlock()
+	if life == nil {
+		return nil, ErrNotRunning
+	}
+	s.testMu.Lock()
+	if s.cancelTest != nil {
+		s.testMu.Unlock()
+		return nil, ErrCredentialTestBusy
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		var stop context.CancelFunc
+		ctx, stop = context.WithTimeout(ctx, credentialTestTimeout)
+		defer stop()
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	stopWithAgent := context.AfterFunc(life, cancel)
+	done := make(chan struct{})
+	s.cancelTest, s.testDone = cancel, done
+	s.testMu.Unlock()
+	started := time.Now()
+	defer func() {
+		if recover() != nil {
+			results, err = nil, errors.New("the credential test failed internally")
+		}
+		stopWithAgent()
+		cancel()
+		s.testMu.Lock()
+		s.cancelTest, s.testDone = nil, nil
+		close(done)
+		s.testMu.Unlock()
+		if s.Logger == nil {
+			return
+		}
+		if err != nil {
+			s.Logger.Warn("credential_test_failed", "jobs", len(jobs), "error", err.Error())
+			return
+		}
+		statuses := map[string]int{}
+		for _, r := range results {
+			statuses[r.Status]++
+		}
+		s.Logger.Info("credential_test", "jobs", len(jobs), "results", statuses, "duration_ms", time.Since(started).Milliseconds())
+	}()
+	var refs credtest.Credentials
+	if s.Credentials != nil {
+		refs = credtest.TransportCredentials{Provider: s.Credentials}
+	}
+	return credtest.RunJobs(ctx, jobs, refs)
 }
 
-// Status reads the running config's tasks and discovery state.
+// CancelCredentialTest stops the running credential test, if any, and waits up to wait for it to
+// end. It reports whether no test is running any more.
+func (s *Service) CancelCredentialTest(wait time.Duration) bool {
+	s.testMu.Lock()
+	cancel, done := s.cancelTest, s.testDone
+	s.testMu.Unlock()
+	if cancel == nil {
+		return true
+	}
+	cancel()
+	select {
+	case <-done:
+		return true
+	case <-time.After(wait):
+		return false
+	}
+}
+
+// Status is a snapshot of monitoring, discovery and credential testing.
+type Status struct {
+	Summary               hostmonitor.Summary      `json:"summary"`
+	Tasks                 []hostmonitor.TaskStatus `json:"tasks"`
+	DiscoveryEnabled      bool                     `json:"discovery_enabled"`
+	DiscoveryRunning      bool                     `json:"discovery_running"`
+	CredentialTestRunning bool                     `json:"credential_test_running"`
+}
+
+// Status reads the running config's tasks, discovery state and whether a credential test runs.
 func (s *Service) Status() Status {
 	s.mu.Lock()
 	engine, runner := s.engine, s.runner
@@ -135,6 +232,9 @@ func (s *Service) Status() Status {
 	if engine != nil {
 		st.DiscoveryEnabled, st.DiscoveryRunning = true, engine.Running()
 	}
+	s.testMu.Lock()
+	st.CredentialTestRunning = s.cancelTest != nil
+	s.testMu.Unlock()
 	return st
 }
 
@@ -154,6 +254,16 @@ func (s *Service) set(engine *sweep.Engine, runner *hostmonitor.Runner) {
 // list, so when discovery logs in to a new device the runner is restarted with the longer list; its
 // saved state means no device starts over.
 func (s *Service) Run(ctx context.Context, cfg hostmonitor.Config) error {
+	ctx, stop := context.WithCancel(ctx) // stopped on return, which ends a running credential test
+	defer stop()
+	s.mu.Lock()
+	s.life = ctx
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.life = nil
+		s.mu.Unlock()
+	}()
 	for {
 		next, err := s.runConfig(ctx, cfg)
 		if err != nil || next == nil {

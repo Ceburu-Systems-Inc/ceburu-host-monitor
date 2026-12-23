@@ -6,12 +6,15 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"html"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -148,11 +151,11 @@ func validateRequest(r Request) error {
 			return errors.New("invalid connection option")
 		}
 	}
-	if r.Options.TLSMode != "" && r.Options.TLSMode != "verify" && r.Options.TLSMode != "disable" {
+	if r.Options.TLSMode != "" && r.Options.TLSMode != "verify" && r.Options.TLSMode != "disable" && r.Options.TLSMode != "unverified" {
 		return errors.New("invalid TLS mode")
 	}
-	if r.Options.TLSMode == "disable" && !r.Options.AllowInsecure {
-		return errors.New("unencrypted transport needs explicit opt-in")
+	if (r.Options.TLSMode == "disable" || r.Options.TLSMode == "unverified") && !r.Options.AllowInsecure {
+		return errors.New("unencrypted or unverified transport needs explicit opt-in")
 	}
 	if strings.Contains(r.Target, "://") {
 		u, e := url.Parse(r.Target)
@@ -219,6 +222,7 @@ const (
 	LDAP       Kind = "ldap"
 	VSphere    Kind = "vsphere"
 	ESXi       Kind = "esxi"
+	VCenter    Kind = "vcenter"
 	HTTP       Kind = "http"
 	OAuth2     Kind = "oauth2"
 	PostgreSQL Kind = "postgresql"
@@ -254,7 +258,7 @@ const (
 // Options contains nonsecret connection/check parameters. Credential material
 // belongs exclusively in Credentials; no raw DSN or arbitrary command is accepted.
 type Options struct {
-	TLSMode         string `json:"tls_mode,omitempty"` // verify (default) or disable with AllowInsecure
+	TLSMode         string `json:"tls_mode,omitempty"` // verify (default), or disable/unverified with AllowInsecure
 	AllowInsecure   bool   `json:"allow_insecure,omitempty"`
 	ServerName      string `json:"server_name,omitempty"`
 	AuthMethod      string `json:"auth_method,omitempty"`
@@ -327,12 +331,26 @@ type Check struct {
 }
 
 type Outcome struct {
-	Authentication State   `json:"authentication"`
-	Authorization  State   `json:"authorization"`
-	Stage          Stage   `json:"stage"`
-	Code           string  `json:"code"`
-	Message        string  `json:"message"`
-	Checks         []Check `json:"checks,omitempty"`
+	Authentication State             `json:"authentication"`
+	Authorization  State             `json:"authorization"`
+	Stage          Stage             `json:"stage"`
+	Code           string            `json:"code"`
+	Message        string            `json:"message"`
+	Checks         []Check           `json:"checks,omitempty"`
+	Details        map[string]string `json:"details,omitempty"` // protocol facts for diagnosis, never secrets
+}
+
+func (o Outcome) with(key, value string) Outcome {
+	if value == "" {
+		return o
+	}
+	details := maps.Clone(o.Details)
+	if details == nil {
+		details = map[string]string{}
+	}
+	details[key] = value
+	o.Details = details
+	return o
 }
 
 type Result struct {
@@ -389,6 +407,15 @@ var messages = map[string]string{
 	"public_endpoint":            "The endpoint also accepts requests without these credentials; authentication is unproven.",
 	"service_unavailable":        "The service is unavailable; retrying may succeed later.",
 	"scope_required":             "A target resource or scope is required for this check.",
+	"host_unreachable":           "The target host or network is unreachable.",
+	"tls_failed":                 "A secure (TLS) connection could not be established; the service may use an unsupported TLS version or is not a TLS service.",
+	"unexpected_service":         "The port answered, but not as the expected service; check the port and protocol.",
+	"method_not_offered":         "The server does not allow this sign-in method for this account.",
+	"unsupported_algorithm":      "The server and the agent have no encryption or key-exchange method in common.",
+	"additional_verification":    "The server asked for an extra sign-in step (for example a one-time code) that the test cannot complete; credential validity is unknown.",
+	"key_passphrase_required":    "The private key is encrypted; supply its passphrase.",
+	"key_passphrase_incorrect":   "The private key passphrase is incorrect.",
+	"key_invalid":                "The private key could not be read; check that it is a complete PEM or OpenSSH private key.",
 }
 
 func failure(stage Stage, code string) Outcome {
@@ -429,10 +456,31 @@ func networkFailure(err error) Outcome {
 	if errors.As(err, &ne) && ne.Timeout() {
 		return failure(Connectivity, "timeout")
 	}
-	if errors.Is(err, syscall.ECONNREFUSED) {
+	var alert tls.AlertError
+	var record tls.RecordHeaderError
+	if errors.As(err, &alert) || errors.As(err, &record) || strings.Contains(err.Error(), "tls: ") {
+		return failure(Connectivity, "tls_failed")
+	}
+	if isErrno(err, syscall.ECONNREFUSED, wsaECONNREFUSED) {
 		return failure(Connectivity, "connection_refused")
 	}
+	if isErrno(err, syscall.EHOSTUNREACH, syscall.ENETUNREACH, wsaEHOSTUNREACH, wsaENETUNREACH) {
+		return failure(Connectivity, "host_unreachable")
+	}
 	return failure(Connectivity, "connection_failed")
+}
+
+// Winsock error numbers; Windows socket errors never match syscall.ECONNREFUSED etc.
+const (
+	wsaENETUNREACH  syscall.Errno = 10051
+	wsaECONNRESET   syscall.Errno = 10054
+	wsaECONNREFUSED syscall.Errno = 10061
+	wsaEHOSTUNREACH syscall.Errno = 10065
+)
+
+func isErrno(err error, codes ...syscall.Errno) bool {
+	var errno syscall.Errno
+	return errors.As(err, &errno) && slices.Contains(codes, errno)
 }
 func outcomeStatus(o Outcome) string {
 	if o.Code == "canceled" {
@@ -466,7 +514,7 @@ func sanitize(o Outcome, c Credential) Outcome {
 	scrub := func(value string) string {
 		for name, secret := range c.fields {
 			if secret != "" && !strings.Contains(name, "_file") && name != "username" && name != "client_id" && name != "access_key_id" {
-				value = strings.ReplaceAll(value, secret, "[redacted]")
+				value = redactSecret(value, secret, "[redacted]")
 			}
 		}
 		value = strings.Map(func(r rune) rune {
@@ -487,8 +535,56 @@ func sanitize(o Outcome, c Credential) Outcome {
 		o.Checks[i].Name = scrub(o.Checks[i].Name)
 		o.Checks[i].Code = scrub(o.Checks[i].Code)
 	}
+	if len(o.Details) > 0 {
+		details := make(map[string]string, len(o.Details))
+		for k, v := range o.Details {
+			if len(details) < 32 {
+				details[scrub(k)] = scrub(v)
+			}
+		}
+		o.Details = details
+	}
 	return o
 }
+
+// redactSecret also masks the trimmed and XML-escaped forms; secrets under four
+// characters are masked only as whole tokens.
+func redactSecret(value, secret, mask string) string {
+	variants := []string{secret, strings.TrimSpace(secret), html.EscapeString(secret)}
+	for _, s := range variants {
+		if s == "" {
+			continue
+		}
+		if len(s) >= 4 {
+			value = strings.ReplaceAll(value, s, mask)
+			continue
+		}
+		var b strings.Builder
+		for rest := value; ; {
+			at := strings.Index(rest, s)
+			if at < 0 {
+				b.WriteString(rest)
+				break
+			}
+			before, after := rest[:at], rest[at+len(s):]
+			if !endsInWord(before) && !startsWithWord(after) {
+				b.WriteString(before)
+				b.WriteString(mask)
+			} else {
+				b.WriteString(rest[:at+len(s)])
+			}
+			rest = after
+		}
+		value = b.String()
+	}
+	return value
+}
+
+func isWordByte(c byte) bool {
+	return c == '_' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= 0x80
+}
+func endsInWord(s string) bool     { return s != "" && isWordByte(s[len(s)-1]) }
+func startsWithWord(s string) bool { return s != "" && isWordByte(s[0]) }
 
 // LoadConfig is optional. Embedding applications can pass Config and Request
 // values directly to NewDefault/CheckAll without reading any file.
@@ -562,6 +658,7 @@ func Catalog() []Protocol {
 		{LDAP, []string{"simple", "starttls"}, "Verified LDAP bind and optional base-object read"},
 		{VSphere, []string{"password"}, "vSphere login and session read"},
 		{ESXi, []string{"password"}, "ESXi login and session read"},
+		{VCenter, []string{"password"}, "vCenter Server login and session read"},
 		{PostgreSQL, []string{"password"}, "Required password challenge and SELECT 1"},
 		{MySQL, []string{"password"}, "Authenticated user and SELECT 1"},
 		{MSSQL, []string{"password"}, "SQL login and SELECT 1"},
@@ -612,7 +709,14 @@ func tlsConfig(r Request, c Credential) (*tls.Config, error) {
 		}
 	}
 	config := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: name}
-	if file := c.Get("tls_ca_file"); file != "" {
+	if r.Options.TLSMode == "unverified" {
+		if !r.Options.AllowInsecure {
+			return nil, errors.New("unverified TLS requires opt-in")
+		}
+		config.InsecureSkipVerify = true
+		config.MinVersion = tls.VersionTLS10
+		config.CipherSuites = legacyCipherSuites()
+	} else if file := c.Get("tls_ca_file"); file != "" {
 		data, e := credentialFile(file)
 		if e != nil {
 			return nil, e
@@ -644,6 +748,20 @@ func tlsConfig(r Request, c Credential) (*tls.Config, error) {
 	}
 	return config, nil
 }
+
+// legacyCipherSuites adds the suites older ESXi and Windows hosts need, never RC4.
+func legacyCipherSuites() []uint16 {
+	var ids []uint16
+	for _, list := range [][]*tls.CipherSuite{tls.CipherSuites(), tls.InsecureCipherSuites()} {
+		for _, s := range list {
+			if !strings.Contains(s.Name, "RC4") {
+				ids = append(ids, s.ID)
+			}
+		}
+	}
+	return ids
+}
+
 func address(r Request, defaultPort int) string {
 	port := r.Port
 	if port == 0 {
